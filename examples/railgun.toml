@@ -1,0 +1,29 @@
+# Railgun example configuration. Mirrors railgun-go/examples/routes.json.
+
+[server]
+listen = "0.0.0.0:8080"
+admin = "127.0.0.1:9090"
+# workers = 2        # default: usable cores (affinity mask and cgroup quota)
+
+[[upstream]]
+name = "app"
+addrs = ["127.0.0.1:9001"]
+
+[[route]]
+host = "app.test"
+upstream = "app"
+
+# Defaults shown; every field is optional.
+[limits]
+read_buffer = 16384          # max request head; larger is answered 431
+upstream_buffer = 16384      # max response head
+copy_buffer = 65536
+max_idle_per_member = 512    # idle upstream keepalive connections per core per member
+
+[timeouts]
+idle_ms = 75000              # downstream keepalive idle
+head_ms = 15000              # reading one request head
+write_ms = 15000             # writing one response
+upstream_ms = 30000          # one upstream operation
+connect_ms = 5000
+pool_idle_ms = 30000         # max age of an idle pooled upstream connection
