@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod conn;
 pub mod cores;
 pub mod listener;
 pub mod metrics;
 pub mod pool;
+pub mod relay;
 pub mod worker;

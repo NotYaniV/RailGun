@@ -6,12 +6,12 @@ use std::io;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use compio::io::AsyncWriteExt;
-use compio::net::{TcpListener, TcpStream};
+use compio::net::TcpListener;
 use compio::runtime::{Runtime, RuntimeBuilder};
 use futures_util::future::{Either, select};
 
 use crate::config::SharedConfig;
+use crate::conn::{CoreCtx, serve};
 use crate::metrics::{CoreMetrics, bump};
 
 pub struct WorkerHandle {
@@ -49,28 +49,23 @@ pub fn spawn_worker(
 
 async fn accept_loop(
     listener: std::net::TcpListener,
-    _config: Arc<SharedConfig>,
+    config: Arc<SharedConfig>,
     metrics: Arc<CoreMetrics>,
     shutdown: flume::Receiver<()>,
 ) {
     let listener = TcpListener::from_std(listener).expect("adopt listener");
+    let ctx = CoreCtx::new(config, metrics.clone());
     let mut stop = std::pin::pin!(shutdown.recv_async());
     loop {
         let accept = std::pin::pin!(listener.accept());
         match select(accept, stop.as_mut()).await {
             Either::Left((Ok((stream, _)), _)) => {
                 bump(&metrics.accepts, 1);
-                compio::runtime::spawn(placeholder(stream)).detach();
+                let _ = stream.set_nodelay(true);
+                compio::runtime::spawn(serve(stream, ctx.clone())).detach();
             }
             Either::Left((Err(_), _)) => continue,
             Either::Right(_) => return,
         }
     }
-}
-
-// Replaced by conn::serve in Task 9.
-async fn placeholder(mut stream: TcpStream) {
-    let _ = stream
-        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .await;
 }

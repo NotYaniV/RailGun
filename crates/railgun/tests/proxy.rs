@@ -1,0 +1,373 @@
+//! The HTTP/1.1 exchange loop, end to end through a real proxy worker.
+//! Cases ported from railgun-go internal/proxy tests where noted.
+mod common;
+
+use std::io::{Read, Write};
+use std::time::Duration;
+
+use common::{Client, config_to, ok_response, start_origin, start_proxy, start_raw_origin};
+
+fn echo_path() -> common::Origin {
+    start_origin(|r| ok_response(&r.target))
+}
+
+#[test]
+fn basic_get() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    let r = Client::connect(p.addr).get("/hello").unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"/hello");
+}
+
+#[test]
+fn keepalive_reuses_upstream() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    for i in 0..5 {
+        assert_eq!(
+            c.get(&format!("/{i}")).unwrap().body,
+            format!("/{i}").as_bytes()
+        );
+    }
+    let mut c2 = Client::connect(p.addr);
+    assert_eq!(c2.get("/x").unwrap().status, 200);
+    assert_eq!(
+        o.accepted(),
+        1,
+        "one pooled upstream connection serves both clients"
+    );
+}
+
+#[test]
+fn body_sizes_0_1_1k_64k_1m_exact() {
+    let o = start_origin(|r| {
+        let n: usize = std::str::from_utf8(&r.target[1..])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        ok_response(&body)
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    for n in [0usize, 1, 1024, 65536, 1 << 20] {
+        let r = c.get(&format!("/{n}")).unwrap();
+        assert_eq!(r.body.len(), n);
+        assert!(
+            r.body
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == (i % 251) as u8),
+            "size {n} corrupted"
+        );
+    }
+}
+
+#[test]
+fn chunked_response_relayed() {
+    let o = start_origin(|_| {
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec()
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    let r = c.get("/").unwrap();
+    assert!(
+        r.head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    );
+    assert_eq!(common::dechunk(&r.body), b"hello world");
+    assert_eq!(
+        c.get("/again").unwrap().status,
+        200,
+        "keepalive survives a chunked response"
+    );
+}
+
+#[test]
+fn request_body_content_length() {
+    let o = start_origin(|r| ok_response(&r.body));
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"POST / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 11\r\n\r\nhello world");
+    assert_eq!(c.read(b"POST").unwrap().body, b"hello world");
+    let seen = o.requests();
+    assert_eq!(
+        seen[0]
+            .head_str()
+            .to_ascii_lowercase()
+            .matches("content-length:")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn chunked_request_body_across_many_reads() {
+    let o = start_origin(|r| ok_response(&common::dechunk(&r.body)));
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"POST / HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\n\r\n");
+    for piece in [
+        &b"5\r\nhel"[..],
+        b"lo\r\n",
+        b"6\r",
+        b"\n wor",
+        b"ld\r\n0\r",
+        b"\n\r\n",
+    ] {
+        std::thread::sleep(Duration::from_millis(20));
+        c.send(piece);
+    }
+    assert_eq!(c.read(b"POST").unwrap().body, b"hello world");
+    assert_eq!(c.get("/after").unwrap().status, 200);
+}
+
+#[test]
+fn head_has_no_body() {
+    // HEAD gets the length without the body; the follow-up GET gets both.
+    let o = start_origin(|r| match r.method.as_slice() {
+        b"HEAD" => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec(),
+        _ => ok_response(b"after"),
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"HEAD / HTTP/1.1\r\nHost: app.test\r\n\r\n");
+    let r = c.read(b"HEAD").unwrap();
+    assert!(r.head.contains("Content-Length: 5"));
+    assert!(r.body.is_empty());
+    // The connection must still be in sync: no phantom 5-byte body.
+    assert_eq!(c.get("/next").unwrap().body, b"after");
+}
+
+#[test]
+fn bodyless_statuses_204_304() {
+    let o = start_origin(|r| match r.target.as_slice() {
+        b"/204" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+        _ => b"HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n".to_vec(),
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    assert_eq!(c.get("/204").unwrap().status, 204);
+    assert_eq!(c.get("/304").unwrap().status, 304);
+    assert_eq!(c.get("/204").unwrap().status, 204);
+}
+
+#[test]
+fn unknown_host_502() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+    assert_eq!(c.read(b"GET").unwrap().status, 502);
+    assert_eq!(o.accepted(), 0);
+}
+
+#[test]
+fn http10_without_host_is_400() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"GET / HTTP/1.0\r\n\r\n");
+    assert_eq!(c.read(b"GET").unwrap().status, 400);
+}
+
+#[test]
+fn connect_method_405() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"CONNECT app.test:443 HTTP/1.1\r\nHost: app.test\r\n\r\n");
+    assert_eq!(c.read(b"CONNECT").unwrap().status, 405);
+    assert_eq!(o.accepted(), 0);
+}
+
+#[test]
+fn smuggling_requests_rejected_400() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    for req in [
+        &b"POST / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        b"POST / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: app.test\r\nX: a\r\n b\r\n\r\n",
+        b"GET / HTTP/1.1\nHost: app.test\n\n",
+    ] {
+        let mut c = Client::connect(p.addr);
+        c.send(req);
+        let r = c.read(b"GET").unwrap();
+        assert_eq!(r.status, 400, "{}", String::from_utf8_lossy(req));
+        assert!(c.is_closed(), "connection must close after a framing error");
+    }
+    assert_eq!(o.accepted(), 0, "nothing smuggled reaches the origin");
+}
+
+#[test]
+fn oversized_head_431() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    let big = format!(
+        "GET / HTTP/1.1\r\nHost: app.test\r\nX-Big: {}\r\n\r\n",
+        "a".repeat(20_000)
+    );
+    let _ = c.s.write_all(big.as_bytes());
+    assert_eq!(c.read(b"GET").unwrap().status, 431);
+}
+
+#[test]
+fn pipelined_requests_are_served_in_order() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"GET /1 HTTP/1.1\r\nHost: app.test\r\n\r\nGET /2 HTTP/1.1\r\nHost: app.test\r\n\r\nPOST /3 HTTP/1.1\r\nHost: app.test\r\nContent-Length: 2\r\n\r\nxyGET /4 HTTP/1.1\r\nHost: app.test\r\n\r\n");
+    for (m, want) in [
+        (&b"GET"[..], "/1"),
+        (b"GET", "/2"),
+        (b"POST", "/3"),
+        (b"GET", "/4"),
+    ] {
+        assert_eq!(c.read(m).unwrap().body, want.as_bytes());
+    }
+}
+
+#[test]
+fn expect_100_continue_relayed_before_body() {
+    let o = start_raw_origin(|mut s| {
+        let mut pending = Vec::new();
+        let mut tmp = [0u8; 4096];
+        // Read the head only, answer 100, then read the body.
+        while !pending.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut tmp).unwrap();
+            pending.extend_from_slice(&tmp[..n]);
+        }
+        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        let mut body = [0u8; 5];
+        let already =
+            pending.len() - (pending.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4);
+        assert_eq!(already, 0, "body must not be sent before 100");
+        s.read_exact(&mut body).unwrap();
+        s.write_all(&ok_response(&body)).unwrap();
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(
+        b"POST / HTTP/1.1\r\nHost: app.test\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+    );
+    let interim = c.read(b"POST").unwrap();
+    assert_eq!(interim.status, 100);
+    c.send(b"hello");
+    assert_eq!(c.read(b"POST").unwrap().body, b"hello");
+}
+
+#[test]
+fn truncated_upstream_body_closes_client() {
+    let o = start_raw_origin(|mut s| {
+        let mut pending = Vec::new();
+        common::read_request(&mut s, &mut pending);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+            .unwrap();
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    assert!(
+        c.get("/").is_none(),
+        "a truncated body must not look complete"
+    );
+}
+
+#[test]
+fn silent_upstream_is_504() {
+    let o = start_raw_origin(|mut s| {
+        let mut pending = Vec::new();
+        common::read_request(&mut s, &mut pending);
+        std::thread::sleep(Duration::from_secs(6)); // never answers in time
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    assert_eq!(c.get("/").unwrap().status, 504);
+}
+
+#[test]
+fn until_close_response_ends_for_client() {
+    let o = start_raw_origin(|mut s| {
+        let mut pending = Vec::new();
+        common::read_request(&mut s, &mut pending);
+        s.write_all(b"HTTP/1.1 200 OK\r\n\r\nstream until close")
+            .unwrap();
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    let r = c.get("/").unwrap();
+    assert_eq!(r.body, b"stream until close");
+}
+
+#[test]
+fn client_abort_mid_body_discards_upstream() {
+    let o = start_origin(|_| ok_response(&vec![b'z'; 8 << 20]));
+    let p = start_proxy(&config_to(o.addr), 1);
+    {
+        let mut c = Client::connect(p.addr);
+        c.send(b"GET /big HTTP/1.1\r\nHost: app.test\r\n\r\n");
+        let mut some = [0u8; 1024];
+        c.s.read_exact(&mut some).unwrap();
+    } // client gone mid-body
+    std::thread::sleep(Duration::from_millis(200));
+    // The next request must not be answered with the tail of the aborted body.
+    let mut c = Client::connect(p.addr);
+    c.send(b"GET /small HTTP/1.1\r\nHost: app.test\r\n\r\n");
+    let r = c.read(b"GET").unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body.len(), 8 << 20);
+    assert_eq!(
+        o.accepted(),
+        2,
+        "the aborted upstream connection was not pooled"
+    );
+}
+
+#[test]
+fn connection_named_headers_not_forwarded() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: X-Secret\r\nX-Secret: 1\r\nKeep-Alive: 5\r\n\r\n");
+    assert_eq!(c.read(b"GET").unwrap().status, 200);
+    let head = o.requests()[0].head_str().to_ascii_lowercase();
+    assert!(!head.contains("x-secret"), "{head}");
+    assert!(!head.contains("keep-alive: 5"), "{head}");
+    assert!(head.contains("connection: keep-alive"), "{head}");
+}
+
+#[test]
+fn client_connection_close_is_honoured() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n");
+    let r = c.read(b"GET").unwrap();
+    assert!(r.head.to_ascii_lowercase().contains("connection: close"));
+    assert!(c.is_closed());
+}
+
+#[test]
+fn concurrent_200_clients() {
+    let o = echo_path();
+    let p = start_proxy(&config_to(o.addr), 2);
+    let addr = p.addr;
+    let threads: Vec<_> = (0..200)
+        .map(|i| {
+            std::thread::spawn(move || {
+                let mut c = Client::connect(addr);
+                for j in 0..5 {
+                    let path = format!("/{i}/{j}");
+                    assert_eq!(c.get(&path).unwrap().body, path.as_bytes());
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+}

@@ -1,0 +1,340 @@
+//! The downstream connection: an HTTP/1.1 keepalive loop, one exchange at a
+//! time, written as straight-line async code on its owning core.
+
+use std::cell::RefCell;
+use std::io;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use compio::net::TcpStream;
+use railgun_http::{
+    BodyFraming, HeadError, RequestHead, ResponseHead, append_error_response, append_request_head,
+    append_response_head, parse_request, parse_response,
+};
+
+use crate::config::{SharedConfig, Snapshot};
+use crate::metrics::CoreMetrics;
+use crate::pool::{Pool, Upstream};
+use crate::relay::{read_more, relay_body, write_all};
+
+/// How long to wait for an origin's `100 Continue` before sending the body
+/// anyway (RFC 9110 10.1.1: a client may not wait indefinitely either).
+const EXPECT_WAIT: Duration = Duration::from_secs(1);
+
+/// Per-core state shared by every connection task on that core.
+pub struct CoreCtx {
+    pub pool: Pool,
+    pub shared: Arc<SharedConfig>,
+    /// The core's current snapshot. Each exchange clones the `Rc` (non-atomic)
+    /// and keeps it for the whole exchange; cloning the inner `Arc` per
+    /// request would bounce its refcount cache line between cores.
+    pub snapshot: RefCell<Rc<Arc<Snapshot>>>,
+    pub metrics: Arc<CoreMetrics>,
+    bufs: RefCell<Vec<Vec<u8>>>,
+}
+
+impl CoreCtx {
+    pub fn new(shared: Arc<SharedConfig>, metrics: Arc<CoreMetrics>) -> Rc<CoreCtx> {
+        let snap = shared.current();
+        let pool = Pool::new(
+            snap.limits.max_idle_per_member,
+            snap.timeouts.pool_idle,
+            snap.timeouts.connect,
+        );
+        Rc::new(CoreCtx {
+            pool,
+            shared,
+            snapshot: RefCell::new(Rc::new(snap)),
+            metrics,
+            bufs: RefCell::default(),
+        })
+    }
+
+    /// The snapshot for the next exchange, picking up a reload if one landed.
+    pub fn snapshot(&self) -> Rc<Arc<Snapshot>> {
+        let current = self.snapshot.borrow().generation;
+        if let Some(next) = self.shared.load_if_newer(current) {
+            self.pool.prune(&next);
+            *self.snapshot.borrow_mut() = Rc::new(next);
+        }
+        self.snapshot.borrow().clone()
+    }
+
+    /// An upstream-side buffer for one exchange, from this core's free list.
+    fn take_buf(&self, cap: usize) -> Vec<u8> {
+        match self.bufs.borrow_mut().pop() {
+            Some(b) if b.capacity() >= cap => b,
+            _ => Vec::with_capacity(cap),
+        }
+    }
+
+    fn give_buf(&self, mut b: Vec<u8>) {
+        b.clear();
+        let mut bufs = self.bufs.borrow_mut();
+        if bufs.len() < 64 {
+            bufs.push(b);
+        }
+    }
+}
+
+/// Outcome of reading a message head.
+enum Head<H> {
+    Ok(usize, H),
+    /// Clean close before any byte of a new message.
+    Closed,
+    Err(HeadError),
+    /// I/O failure, including a timeout (`TimedOut`), idle or mid-head.
+    Io(io::Error),
+}
+
+type ParseFn<H> = fn(&[u8]) -> Result<Option<(usize, H)>, HeadError>;
+
+/// Read until `parse` finds a complete head in `buf`, which keeps any bytes
+/// already read. A head that does not fit in `limit` bytes is `HeadTooLarge`.
+async fn read_head<H>(
+    s: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    limit: usize,
+    first_byte_timeout: Duration,
+    head_timeout: Duration,
+    parse: ParseFn<H>,
+) -> Head<H> {
+    loop {
+        match parse(buf) {
+            Ok(Some((n, h))) => return Head::Ok(n, h),
+            Ok(None) => {}
+            Err(e) => return Head::Err(e),
+        }
+        if buf.len() >= limit || buf.len() == buf.capacity() {
+            return Head::Err(HeadError::HeadTooLarge);
+        }
+        let t = if buf.is_empty() {
+            first_byte_timeout
+        } else {
+            head_timeout
+        };
+        match read_more(s, buf, t).await {
+            Ok(0) if buf.is_empty() => return Head::Closed,
+            Ok(0) => return Head::Io(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => {}
+            Err(e) => return Head::Io(e),
+        }
+    }
+}
+
+async fn send_error(down: &mut TcpStream, out: &mut Vec<u8>, status: u16, t: Duration) {
+    out.clear();
+    append_error_response(out, status);
+    let _ = write_all(down, out, t).await;
+}
+
+/// Serve one downstream connection until it closes or must be closed.
+pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
+    let read_cap = ctx.snapshot.borrow().limits.read_buffer;
+    let mut rbuf: Vec<u8> = Vec::with_capacity(read_cap);
+    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    let mut first = true;
+    loop {
+        let snap = ctx.snapshot();
+        let t = &snap.timeouts;
+        let idle = if first { t.head } else { t.idle };
+        first = false;
+
+        let (hlen, req) = match read_head(
+            &mut down,
+            &mut rbuf,
+            snap.limits.read_buffer,
+            idle,
+            t.head,
+            parse_request,
+        )
+        .await
+        {
+            Head::Ok(n, h) => (n, h),
+            Head::Closed | Head::Io(_) => return,
+            Head::Err(e) => return send_error(&mut down, &mut out, e.status(), t.write).await,
+        };
+
+        if req.method.get(&rbuf) == b"CONNECT" {
+            return send_error(&mut down, &mut out, 405, t.write).await;
+        }
+        if req.host.is_empty() {
+            return send_error(&mut down, &mut out, 400, t.write).await;
+        }
+        let Some(route) = snap.route(req.host_no_port(&rbuf)) else {
+            return send_error(&mut down, &mut out, 502, t.write).await;
+        };
+
+        out.clear();
+        append_request_head(&mut out, &rbuf, &req);
+        let is_head = req.method.get(&rbuf) == b"HEAD";
+        rbuf.drain(..hlen);
+
+        let mut up = match ctx.pool.acquire(route, &snap.upstream(route).addrs).await {
+            Ok(u) => u,
+            Err(_) => return send_error(&mut down, &mut out, 502, t.write).await,
+        };
+        let mut ubuf = ctx.take_buf(snap.limits.copy_buffer.max(snap.limits.upstream_buffer));
+        let result = exchange(
+            &mut down, &mut up, &req, is_head, &snap, &mut rbuf, &mut ubuf, &mut out,
+        )
+        .await;
+        match result {
+            Ok(Done {
+                client_keep,
+                upstream_keep,
+            }) => {
+                // An origin that sent bytes past its response is out of sync;
+                // its next "response" would belong to nobody.
+                if upstream_keep && ubuf.is_empty() {
+                    ctx.pool.release(up);
+                }
+                ctx.give_buf(ubuf);
+                if !client_keep {
+                    return;
+                }
+            }
+            Err(status) => {
+                ctx.give_buf(ubuf);
+                if let Some(s) = status {
+                    send_error(&mut down, &mut out, s, t.write).await;
+                }
+                return;
+            }
+        }
+    }
+}
+
+struct Done {
+    client_keep: bool,
+    upstream_keep: bool,
+}
+
+/// One request/response exchange over an acquired upstream connection.
+/// `Err(Some(status))`: nothing was sent to the client yet, answer `status`.
+/// `Err(None)`: the response was already started; just close.
+#[allow(clippy::too_many_arguments)]
+async fn exchange(
+    down: &mut TcpStream,
+    up: &mut Upstream,
+    req: &RequestHead,
+    is_head: bool,
+    snap: &Snapshot,
+    rbuf: &mut Vec<u8>,
+    ubuf: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<Done, Option<u16>> {
+    let t = &snap.timeouts;
+    let upstream_status = |e: &io::Error| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            504
+        } else {
+            502
+        }
+    };
+
+    write_all(&mut up.stream, out, t.upstream)
+        .await
+        .map_err(|e| Some(upstream_status(&e)))?;
+
+    let has_body = !matches!(req.framing, BodyFraming::None | BodyFraming::Length(0));
+    let mut early: Option<(usize, ResponseHead)> = None;
+    let mut client_keep = req.keep_alive;
+
+    if req.expect_continue && has_body && rbuf.is_empty() {
+        // Wait briefly for the origin's verdict before asking the client for
+        // the body.
+        match read_head(
+            &mut up.stream,
+            ubuf,
+            snap.limits.upstream_buffer,
+            EXPECT_WAIT,
+            t.upstream,
+            parse_response,
+        )
+        .await
+        {
+            Head::Ok(n, h) if h.status == 100 => {
+                out.clear();
+                out.extend_from_slice(&ubuf[..n]);
+                ubuf.drain(..n);
+                write_all(down, out, t.write).await.map_err(|_| None)?;
+            }
+            Head::Ok(n, h) => {
+                // Final response without wanting the body: the client's
+                // unsent body makes the connection unusable afterwards.
+                client_keep = false;
+                early = Some((n, h));
+            }
+            // No 100 within EXPECT_WAIT: send the body anyway.
+            Head::Io(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            Head::Closed | Head::Err(_) => return Err(Some(502)),
+            Head::Io(e) => return Err(Some(upstream_status(&e))),
+        }
+    }
+
+    let mut upstream_keep = true;
+    if early.is_none() && has_body {
+        if let Err(e) =
+            relay_body(down, t.head, &mut up.stream, t.upstream, req.framing, rbuf).await
+        {
+            return Err(match e.side {
+                crate::relay::Side::Src => None, // client broke off its own request
+                crate::relay::Side::Dst => Some(upstream_status(&e.err)),
+            });
+        }
+    } else if early.is_some() && has_body {
+        upstream_keep = false;
+    }
+
+    // Response head, forwarding any interim (1xx) responses.
+    let (n, resp) = loop {
+        let (n, resp) = match early.take() {
+            Some(v) => v,
+            None => match read_head(
+                &mut up.stream,
+                ubuf,
+                snap.limits.upstream_buffer,
+                t.upstream,
+                t.upstream,
+                parse_response,
+            )
+            .await
+            {
+                Head::Ok(n, h) => (n, h),
+                Head::Closed | Head::Err(_) => return Err(Some(502)),
+                Head::Io(e) => return Err(Some(upstream_status(&e))),
+            },
+        };
+        if resp.informational() && resp.status != 101 {
+            out.clear();
+            out.extend_from_slice(&ubuf[..n]);
+            ubuf.drain(..n);
+            write_all(down, out, t.write).await.map_err(|_| None)?;
+            continue;
+        }
+        break (n, resp);
+    };
+
+    let framing = resp.framing(if is_head { b"HEAD" } else { b"GET" });
+    if framing == BodyFraming::UntilClose || !resp.keep_alive {
+        upstream_keep = false;
+    }
+    if framing == BodyFraming::UntilClose {
+        client_keep = false;
+    }
+    out.clear();
+    append_response_head(out, ubuf, &resp, !client_keep);
+    ubuf.drain(..n);
+    write_all(down, out, t.write).await.map_err(|_| None)?;
+
+    relay_body(&mut up.stream, t.upstream, down, t.write, framing, ubuf)
+        .await
+        .map_err(|_| None)?;
+
+    Ok(Done {
+        client_keep,
+        upstream_keep,
+    })
+}
