@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use compio::net::{TcpListener, TcpStream};
 use compio::runtime::{Runtime, RuntimeBuilder};
-use futures_util::FutureExt;
 use futures_util::future::{Either, select};
 
 use crate::config::SharedConfig;
@@ -58,17 +57,21 @@ async fn accept_loop(
     // A second handle on the same socket, for the nonblocking drain below.
     let queued = listener.try_clone().expect("clone listener");
     let listener = TcpListener::from_std(listener).expect("adopt listener");
-    let mut drain = shutdown.into_recv_async().shared();
-    let ctx = CoreCtx::new(config, metrics.clone(), drain.clone());
+    let ctx = CoreCtx::new(config, metrics.clone());
+    // One waiter for the shutdown message: the only cross-thread wake. Idle
+    // connections are woken locally by `start_drain`.
+    let mut stop = std::pin::pin!(shutdown.recv_async());
     loop {
         let accept = std::pin::pin!(listener.accept());
-        match select(accept, &mut drain).await {
+        match select(accept, stop.as_mut()).await {
             Either::Left((Ok((stream, _)), _)) => {
                 bump(&metrics.accepts, 1);
                 let _ = stream.set_nodelay(true);
                 compio::runtime::spawn(serve(stream, ctx.clone())).detach();
             }
-            Either::Left((Err(_), _)) => continue,
+            // EMFILE/ENFILE and friends: back off instead of spinning on an
+            // accept that fails at once (NGINX pauses accepts similarly).
+            Either::Left((Err(_), _)) => compio::time::sleep(Duration::from_millis(10)).await,
             Either::Right(_) => break,
         }
     }

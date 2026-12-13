@@ -371,3 +371,68 @@ fn concurrent_200_clients() {
         t.join().unwrap();
     }
 }
+
+#[test]
+fn trickled_head_is_cut_at_head_timeout() {
+    // head_ms = 2000 in config_to bounds the whole head, not each read: one
+    // byte every 100 ms must not keep the connection alive past it.
+    let o = start_origin(|_| ok_response(b"x"));
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    let started = std::time::Instant::now();
+    let head = [b'a'; 200];
+    c.s.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\nX-Slow: ")
+        .unwrap();
+    for b in head {
+        if c.s.write_all(&[b]).is_err() || started.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Still inside the trickle (no idle gap): the proxy must already be gone.
+    // (macOS refuses socket options on a reset socket: that is a close too.)
+    let _ = c.s.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut b = [0u8; 1];
+    match c.s.read(&mut b) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("a trickled head outlived head_ms: {other:?}"),
+    }
+}
+
+#[test]
+fn shutdown_with_many_idle_connections_completes() {
+    // Clients and the in-process origin share this process's descriptors
+    // (~2000): lift the soft limit as the binary does (containers default 1024).
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let lim = getrlimit(Resource::Nofile);
+    let want = lim.maximum.unwrap_or(10240).min(10240);
+    if lim.current.is_some_and(|c| c < want) {
+        let _ = setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(want),
+                maximum: lim.maximum,
+            },
+        );
+    }
+    let o = start_origin(|_| ok_response(b"x"));
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut clients: Vec<Client> = (0..1000).map(|_| Client::connect(p.addr)).collect();
+    for c in &mut clients {
+        c.send(b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n");
+    }
+    for c in &mut clients {
+        assert_eq!(c.read(b"GET").unwrap().status, 200);
+    }
+    // 1000 idle keepalive connections now wait for their next request.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(p);
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "shutdown hung with idle connections"
+    );
+}

@@ -2,13 +2,16 @@
 //! time, written as straight-line async code on its owning core.
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use compio::net::TcpStream;
-use futures_util::future::{Either, Shared, select};
+use futures_util::future::{Either, select};
 use railgun_http::{
     BodyFraming, HeadError, RequestHead, ResponseHead, append_error_response, append_request_head,
     append_response_head, parse_request, parse_response,
@@ -23,8 +26,71 @@ use crate::relay::{Side, read_more, relay_body, tunnel, write_all, write_keep};
 /// anyway (RFC 9110 10.1.1: a client may not wait indefinitely either).
 const EXPECT_WAIT: Duration = Duration::from_secs(1);
 
-/// Resolves when the worker starts draining; cloned into each idle wait.
-pub type DrainSignal = Shared<flume::r#async::RecvFut<'static, ()>>;
+/// Core-local "drain started" broadcast to idle keepalive connections.
+/// Everything happens on the owning core's thread: no lock, no atomic, and no
+/// cross-thread wake (waking hundreds of tasks from another thread can fill
+/// the runtime's remote queue while that thread holds a lock the core needs).
+#[derive(Default)]
+struct Drain {
+    on: Cell<bool>,
+    /// One slot per waiting connection; freed slots are reused.
+    wakers: RefCell<Vec<Option<Waker>>>,
+    free: RefCell<Vec<usize>>,
+}
+
+impl Drain {
+    fn start(&self) {
+        self.on.set(true);
+        for w in self.wakers.borrow_mut().iter_mut().filter_map(Option::take) {
+            w.wake();
+        }
+    }
+
+    fn wait(&self) -> DrainWait<'_> {
+        DrainWait {
+            drain: self,
+            slot: None,
+        }
+    }
+}
+
+struct DrainWait<'a> {
+    drain: &'a Drain,
+    slot: Option<usize>,
+}
+
+impl Future for DrainWait<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let d = self.drain;
+        if d.on.get() {
+            return Poll::Ready(());
+        }
+        let mut wakers = d.wakers.borrow_mut();
+        match self.slot {
+            Some(i) => wakers[i] = Some(cx.waker().clone()),
+            None => {
+                let i = d.free.borrow_mut().pop().unwrap_or_else(|| {
+                    wakers.push(None);
+                    wakers.len() - 1
+                });
+                wakers[i] = Some(cx.waker().clone());
+                self.slot = Some(i);
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for DrainWait<'_> {
+    fn drop(&mut self) {
+        if let Some(i) = self.slot {
+            self.drain.wakers.borrow_mut()[i] = None;
+            self.drain.free.borrow_mut().push(i);
+        }
+    }
+}
 
 /// Per-core state shared by every connection task on that core.
 pub struct CoreCtx {
@@ -36,8 +102,7 @@ pub struct CoreCtx {
     pub snapshot: RefCell<Rc<Arc<Snapshot>>>,
     pub metrics: Arc<CoreMetrics>,
     bufs: RefCell<Vec<Vec<u8>>>,
-    drain: DrainSignal,
-    draining: Cell<bool>,
+    drain: Drain,
     active: Cell<usize>,
 }
 
@@ -51,11 +116,7 @@ impl Drop for ActiveGuard<'_> {
 }
 
 impl CoreCtx {
-    pub fn new(
-        shared: Arc<SharedConfig>,
-        metrics: Arc<CoreMetrics>,
-        drain: DrainSignal,
-    ) -> Rc<CoreCtx> {
+    pub fn new(shared: Arc<SharedConfig>, metrics: Arc<CoreMetrics>) -> Rc<CoreCtx> {
         let snap = shared.current();
         let pool = Pool::new(
             snap.limits.max_idle_per_member,
@@ -68,15 +129,15 @@ impl CoreCtx {
             snapshot: RefCell::new(Rc::new(snap)),
             metrics,
             bufs: RefCell::default(),
-            drain,
-            draining: Cell::new(false),
+            drain: Drain::default(),
             active: Cell::new(0),
         })
     }
 
     /// Stop keeping connections alive: each closes after its current exchange.
+    /// Must be called on the core's own thread (the accept loop does).
     pub fn start_drain(&self) {
-        self.draining.set(true);
+        self.drain.start();
     }
 
     /// Connection tasks still running on this core.
@@ -125,6 +186,9 @@ type ParseFn<H> = fn(&[u8]) -> Result<Option<(usize, H)>, HeadError>;
 
 /// Read until `parse` finds a complete head in `buf`, which keeps any bytes
 /// already read. A head that does not fit in `limit` bytes is `HeadTooLarge`.
+/// `first_byte_timeout` bounds the wait for the first byte; `head_timeout` is
+/// a deadline for the whole head from then on, so a client trickling one byte
+/// at a time cannot hold the connection (slowloris).
 async fn read_head<H>(
     s: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -133,6 +197,9 @@ async fn read_head<H>(
     head_timeout: Duration,
     parse: ParseFn<H>,
 ) -> Head<H> {
+    // Taken only when a head spans more than one read: the common case (the
+    // whole head in one read) never reads the clock here.
+    let mut deadline: Option<Instant> = None;
     loop {
         match parse(buf) {
             Ok(Some((n, h))) => return Head::Ok(n, h),
@@ -145,7 +212,12 @@ async fn read_head<H>(
         let t = if buf.is_empty() {
             first_byte_timeout
         } else {
-            head_timeout
+            let d = *deadline.get_or_insert_with(|| Instant::now() + head_timeout);
+            let left = d.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Head::Io(io::ErrorKind::TimedOut.into());
+            }
+            left
         };
         match read_more(s, buf, t).await {
             Ok(0) if buf.is_empty() => return Head::Closed,
@@ -199,7 +271,7 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
                 parse_request,
             ));
             if drainable {
-                match select(head, ctx.drain.clone()).await {
+                match select(head, std::pin::pin!(ctx.drain.wait())).await {
                     Either::Left((h, _)) => h,
                     Either::Right(_) => return,
                 }
@@ -282,7 +354,7 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
                     ctx.pool.release(up);
                 }
                 ctx.give_buf(ubuf);
-                if !client_keep || ctx.draining.get() {
+                if !client_keep || ctx.drain.on.get() {
                     return;
                 }
             }

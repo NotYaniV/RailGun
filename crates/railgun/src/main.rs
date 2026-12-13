@@ -63,6 +63,33 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
+/// Raise the soft open-file limit as far as the hard limit allows (NGINX's
+/// `worker_rlimit_nofile`; Go's runtime does the same at startup). Every
+/// proxied connection holds two descriptors, so a default soft limit of 1024
+/// caps the proxy near 500 concurrent clients. Returns the limit in effect.
+fn raise_nofile() -> u64 {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let lim = getrlimit(Resource::Nofile);
+    let cur = lim.current.unwrap_or(u64::MAX);
+    let hard = lim.maximum.unwrap_or(u64::MAX);
+    // macOS refuses an unlimited (or above kern.maxfilesperproc) soft limit,
+    // so smaller targets follow the hard limit itself.
+    for target in [hard, 1 << 20, 1 << 18, 1 << 16, 10240] {
+        let target = target.min(hard);
+        if target <= cur {
+            break;
+        }
+        let new = Rlimit {
+            current: Some(target),
+            maximum: lim.maximum,
+        };
+        if setrlimit(Resource::Nofile, new).is_ok() {
+            return target;
+        }
+    }
+    cur
+}
+
 fn load(path: &Path, generation: u64) -> Result<Snapshot, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Snapshot::from_toml(&text, generation).map_err(|e| e.0)
@@ -86,6 +113,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<ExitCode, String> {
+    let nofile = raise_nofile();
     let snap = load(&args.config, 1)?;
     let driver = driver_name();
     if args.require_io_uring && driver != "io_uring" {
@@ -131,7 +159,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
 
     eprintln!(
         "railgun {} listening on {listen} admin {admin_bound} workers={workers} cpus={pinned:?} \
-         driver={driver} instrument={} sample_rate={}",
+         driver={driver} instrument={} sample_rate={} nofile={nofile}",
         env!("CARGO_PKG_VERSION"),
         if args.instrument { "on" } else { "off" },
         args.sample_rate,

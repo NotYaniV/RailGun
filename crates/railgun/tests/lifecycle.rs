@@ -50,6 +50,12 @@ fn config(listen: SocketAddr, routes: &[(&str, SocketAddr)]) -> String {
 static N: AtomicUsize = AtomicUsize::new(0);
 
 fn start(routes: &[(&str, SocketAddr)], args: &[&str]) -> Bin {
+    start_limited(routes, args, None)
+}
+
+/// `start` with the soft open-file limit lowered to `nofile` first, the way a
+/// default container (soft 1024) or a service manager would leave it.
+fn start_limited(routes: &[(&str, SocketAddr)], args: &[&str], nofile: Option<u32>) -> Bin {
     let addr = free_addr();
     let cfg = std::env::temp_dir().join(format!(
         "railgun-test-{}-{}.toml",
@@ -57,7 +63,16 @@ fn start(routes: &[(&str, SocketAddr)], args: &[&str]) -> Bin {
         N.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::write(&cfg, config(addr, routes)).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_railgun"))
+    let mut cmd = match nofile {
+        None => Command::new(env!("CARGO_BIN_EXE_railgun")),
+        Some(n) => {
+            let mut c = Command::new("sh");
+            c.args(["-c", &format!("ulimit -S -n {n} && exec \"$0\" \"$@\"")])
+                .arg(env!("CARGO_BIN_EXE_railgun"));
+            c
+        }
+    };
+    let mut child = cmd
         .arg("--config")
         .arg(&cfg)
         .args(args)
@@ -263,4 +278,18 @@ fn two_workers_idle_rss_under_32mb() {
         .parse()
         .unwrap();
     assert!(kb < 32 * 1024, "idle RSS {kb} kB");
+}
+
+#[test]
+fn low_soft_fd_limit_is_raised() {
+    let o = start_origin(|_| ok_response(b"x"));
+    let b = start_limited(&[("app.test", o.addr)], &["--workers", "1"], Some(64));
+    // 120 concurrent clients need ~240 descriptors (client + upstream each).
+    let mut clients: Vec<Client> = (0..120).map(|_| Client::connect(b.addr)).collect();
+    for c in &mut clients {
+        c.send(b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n");
+    }
+    for (i, c) in clients.iter_mut().enumerate() {
+        assert_eq!(c.read(b"GET").map(|r| r.status), Some(200), "client {i}");
+    }
 }
