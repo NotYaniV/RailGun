@@ -32,3 +32,4 @@ bench/results/
 bench-out/
 *.perf
 perf.data*
+.superpowers/
