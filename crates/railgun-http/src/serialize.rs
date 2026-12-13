@@ -30,6 +30,11 @@ const HOP_BY_HOP: &[&[u8]] = &[
 /// Serialise `req` (parsed from `buf`) for the upstream hop: version
 /// normalised to HTTP/1.1, hop-by-hop headers dropped, framing re-emitted,
 /// and `Connection: keep-alive` (or the upgrade pair) for the pooled hop.
+///
+/// Precondition: `req.host` is non-empty. HTTP/1.0 permits omitting Host, but
+/// the output is HTTP/1.1, which requires it; the proxy rejects host-less
+/// requests before routing. The output may carry up to two more header fields
+/// than the input (`Connection`, and `Transfer-Encoding` re-emitted).
 pub fn append_request_head(dst: &mut Vec<u8>, buf: &[u8], req: &RequestHead) {
     dst.extend_from_slice(req.method.get(buf));
     dst.push(b' ');
