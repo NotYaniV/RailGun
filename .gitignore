@@ -25,3 +25,10 @@ rustc-ice-*.txt
 
 # Local design notes, not tracked
 docs/
+
+# Benchmark harness build output and raw results
+bench/bin/
+bench/results/
+bench-out/
+*.perf
+perf.data*
