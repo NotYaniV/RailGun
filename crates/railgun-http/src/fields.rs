@@ -39,6 +39,13 @@ pub(crate) fn scan_head(buf: &[u8]) -> Result<Option<usize>, HeadError> {
     Ok(None)
 }
 
+/// RFC 9110 token characters.
+pub(crate) fn is_token(v: &[u8]) -> bool {
+    !v.is_empty()
+        && v.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
+}
+
 pub(crate) fn is_ows(c: u8) -> bool {
     c == b' ' || c == b'\t'
 }

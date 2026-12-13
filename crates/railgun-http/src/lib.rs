@@ -6,10 +6,12 @@
 //! hold a borrow of it across an await.
 #![forbid(unsafe_code)]
 
+pub mod chunked;
 mod fields;
 pub mod request;
 pub mod response;
 
+pub use chunked::ChunkScanner;
 pub use request::{RequestHead, parse_request};
 pub use response::{ResponseHead, parse_response};
 
