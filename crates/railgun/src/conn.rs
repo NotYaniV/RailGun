@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compio::net::TcpStream;
 use railgun_http::{
@@ -14,7 +14,7 @@ use railgun_http::{
 };
 
 use crate::config::{SharedConfig, Snapshot};
-use crate::metrics::CoreMetrics;
+use crate::metrics::{CoreMetrics, bump};
 use crate::pool::{Pool, Upstream};
 use crate::relay::{Side, read_more, relay_body, tunnel, write_all, write_keep};
 
@@ -123,9 +123,17 @@ async fn read_head<H>(
     }
 }
 
-async fn send_error(down: &mut TcpStream, out: &mut Vec<u8>, status: u16, t: Duration) {
+async fn send_error(
+    down: &mut TcpStream,
+    out: &mut Vec<u8>,
+    status: u16,
+    t: Duration,
+    m: &CoreMetrics,
+) {
     out.clear();
     append_error_response(out, status);
+    m.response(status);
+    bump(&m.bytes_out, out.len() as u64);
     let _ = write_all(down, out, t).await;
 }
 
@@ -134,6 +142,7 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
     let read_cap = ctx.snapshot.borrow().limits.read_buffer;
     let mut rbuf: Vec<u8> = Vec::with_capacity(read_cap);
     let mut out: Vec<u8> = Vec::with_capacity(4096);
+    let m = &*ctx.metrics;
     let mut first = true;
     loop {
         let snap = ctx.snapshot();
@@ -153,17 +162,20 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
         {
             Head::Ok(n, h) => (n, h),
             Head::Closed | Head::Io(_) => return,
-            Head::Err(e) => return send_error(&mut down, &mut out, e.status(), t.write).await,
+            Head::Err(e) => return send_error(&mut down, &mut out, e.status(), t.write, m).await,
         };
 
+        let start = m.request().then(Instant::now);
+        bump(&m.bytes_in, hlen as u64);
+
         if req.method.get(&rbuf) == b"CONNECT" {
-            return send_error(&mut down, &mut out, 405, t.write).await;
+            return send_error(&mut down, &mut out, 405, t.write, m).await;
         }
         if req.host.is_empty() {
-            return send_error(&mut down, &mut out, 400, t.write).await;
+            return send_error(&mut down, &mut out, 400, t.write, m).await;
         }
         let Some(route) = snap.route(req.host_no_port(&rbuf)) else {
-            return send_error(&mut down, &mut out, 502, t.write).await;
+            return send_error(&mut down, &mut out, 502, t.write, m).await;
         };
 
         out.clear();
@@ -173,11 +185,17 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
 
         let mut up = match ctx.pool.acquire(route, &snap.upstream(route).addrs).await {
             Ok(u) => u,
-            Err(_) => return send_error(&mut down, &mut out, 502, t.write).await,
+            Err(_) => {
+                bump(&m.upstream_errors, 1);
+                return send_error(&mut down, &mut out, 502, t.write, m).await;
+            }
         };
+        if !up.reused {
+            bump(&m.upstream_connects, 1);
+        }
         let mut ubuf = ctx.take_buf(snap.limits.copy_buffer.max(snap.limits.upstream_buffer));
         let mut result = exchange(
-            &mut down, &mut up, &req, is_head, &snap, &mut rbuf, &mut ubuf, &mut out,
+            &mut down, &mut up, &req, is_head, &snap, &mut rbuf, &mut ubuf, &mut out, m,
         )
         .await;
         if let Err(Fail::Retry) = result {
@@ -188,14 +206,18 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
             ubuf.clear();
             result = match ctx.pool.connect(up.member()).await {
                 Ok(fresh) => {
+                    bump(&m.upstream_connects, 1);
                     up = fresh;
                     exchange(
-                        &mut down, &mut up, &req, is_head, &snap, &mut rbuf, &mut ubuf, &mut out,
+                        &mut down, &mut up, &req, is_head, &snap, &mut rbuf, &mut ubuf, &mut out, m,
                     )
                     .await
                 }
                 Err(_) => Err(Fail::Status(502)),
             };
+        }
+        if let Some(start) = start {
+            m.latency(start.elapsed());
         }
         match result {
             Ok(Done::Upgraded) => {
@@ -219,7 +241,8 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
             Err(fail) => {
                 ctx.give_buf(ubuf);
                 if let Fail::Status(s) = fail {
-                    send_error(&mut down, &mut out, s, t.write).await;
+                    bump(&m.upstream_errors, 1);
+                    send_error(&mut down, &mut out, s, t.write, m).await;
                 }
                 return;
             }
@@ -257,6 +280,7 @@ async fn exchange(
     rbuf: &mut Vec<u8>,
     ubuf: &mut Vec<u8>,
     out: &mut Vec<u8>,
+    m: &CoreMetrics,
 ) -> Result<Done, Fail> {
     let t = &snap.timeouts;
     let has_body = !matches!(req.framing, BodyFraming::None | BodyFraming::Length(0));
@@ -319,13 +343,14 @@ async fn exchange(
 
     let mut upstream_keep = true;
     if early.is_none() && has_body {
-        if let Err(e) =
-            relay_body(down, t.head, &mut up.stream, t.upstream, req.framing, rbuf).await
-        {
-            return Err(match e.side {
-                Side::Src => Fail::Abort, // client broke off its own request
-                Side::Dst => upstream_fail(&e.err),
-            });
+        match relay_body(down, t.head, &mut up.stream, t.upstream, req.framing, rbuf).await {
+            Ok(n) => bump(&m.bytes_in, n),
+            Err(e) => {
+                return Err(match e.side {
+                    Side::Src => Fail::Abort, // client broke off its own request
+                    Side::Dst => upstream_fail(&e.err),
+                });
+            }
         }
     } else if early.is_some() && has_body {
         upstream_keep = false;
@@ -377,6 +402,7 @@ async fn exchange(
         out.clear();
         append_response_head(out, ubuf, &resp, false);
         ubuf.drain(..n);
+        bump(&m.bytes_out, out.len() as u64);
         write_all(down, out, t.write)
             .await
             .map_err(|_| Fail::Abort)?;
@@ -393,13 +419,16 @@ async fn exchange(
     out.clear();
     append_response_head(out, ubuf, &resp, !client_keep);
     ubuf.drain(..n);
+    m.response(resp.status);
+    bump(&m.bytes_out, out.len() as u64);
     write_all(down, out, t.write)
         .await
         .map_err(|_| Fail::Abort)?;
 
-    relay_body(&mut up.stream, t.upstream, down, t.write, framing, ubuf)
+    let body = relay_body(&mut up.stream, t.upstream, down, t.write, framing, ubuf)
         .await
         .map_err(|_| Fail::Abort)?;
+    bump(&m.bytes_out, body);
 
     Ok(Done::Exchanged {
         client_keep,

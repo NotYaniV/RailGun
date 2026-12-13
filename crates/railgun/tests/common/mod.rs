@@ -30,6 +30,11 @@ impl Drop for TestProxy {
 /// Start `workers` in-process workers sharing one reuseport port on 127.0.0.1.
 /// `config_toml`'s `listen` is ignored; an ephemeral port is used.
 pub fn start_proxy(config_toml: &str, workers: usize) -> TestProxy {
+    start_proxy_with(config_toml, workers, 64)
+}
+
+/// `start_proxy` with latency sampled for 1 in `sample_every` requests (0: off).
+pub fn start_proxy_with(config_toml: &str, workers: usize, sample_every: u64) -> TestProxy {
     let snapshot = Snapshot::from_toml(config_toml, 1).expect("test config");
     let config = Arc::new(SharedConfig::new(snapshot));
     let first = bind_reuseport("127.0.0.1:0".parse().unwrap(), 1024).unwrap();
@@ -41,7 +46,7 @@ pub fn start_proxy(config_toml: &str, workers: usize) -> TestProxy {
     let mut handles = Vec::new();
     let mut metrics = Vec::new();
     for (i, l) in listeners.into_iter().enumerate() {
-        let m = Arc::new(CoreMetrics::default());
+        let m = Arc::new(CoreMetrics::new(sample_every));
         metrics.push(m.clone());
         // CPU 0 for every worker keeps tests independent of the host's cores.
         let _ = i;

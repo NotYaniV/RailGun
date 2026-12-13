@@ -118,7 +118,8 @@ async fn write_prefix(
     }
 }
 
-/// Relay one body of `framing` from `src` to `dst`.
+/// Relay one body of `framing` from `src` to `dst`; returns the bytes written
+/// to `dst` (chunk framing included).
 pub async fn relay_body(
     src: &mut TcpStream,
     src_timeout: Duration,
@@ -126,9 +127,9 @@ pub async fn relay_body(
     dst_timeout: Duration,
     framing: BodyFraming,
     buf: &mut Vec<u8>,
-) -> Result<(), RelayError> {
+) -> Result<u64, RelayError> {
     match framing {
-        BodyFraming::None | BodyFraming::Length(0) => Ok(()),
+        BodyFraming::None | BodyFraming::Length(0) => Ok(0),
         BodyFraming::Length(n) => {
             let mut remaining = n;
             loop {
@@ -146,12 +147,13 @@ pub async fn relay_body(
                     .map_err(RelayError::dst)?;
                 remaining -= k as u64;
                 if remaining == 0 {
-                    return Ok(());
+                    return Ok(n);
                 }
             }
         }
         BodyFraming::Chunked => {
             let mut scanner = ChunkScanner::default();
+            let mut sent = 0u64;
             loop {
                 if buf.is_empty()
                     && read_more(src, buf, src_timeout)
@@ -167,24 +169,29 @@ pub async fn relay_body(
                 write_prefix(dst, buf, used, dst_timeout)
                     .await
                     .map_err(RelayError::dst)?;
+                sent += used as u64;
                 if done {
-                    return Ok(());
+                    return Ok(sent);
                 }
             }
         }
-        BodyFraming::UntilClose => loop {
-            if buf.is_empty()
-                && read_more(src, buf, src_timeout)
+        BodyFraming::UntilClose => {
+            let mut sent = 0u64;
+            loop {
+                if buf.is_empty()
+                    && read_more(src, buf, src_timeout)
+                        .await
+                        .map_err(RelayError::src)?
+                        == 0
+                {
+                    return Ok(sent);
+                }
+                sent += buf.len() as u64;
+                write_all(dst, buf, dst_timeout)
                     .await
-                    .map_err(RelayError::src)?
-                    == 0
-            {
-                return Ok(());
+                    .map_err(RelayError::dst)?;
             }
-            write_all(dst, buf, dst_timeout)
-                .await
-                .map_err(RelayError::dst)?;
-        },
+        }
     }
 }
 

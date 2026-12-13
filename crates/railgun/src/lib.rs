@@ -1,6 +1,7 @@
 //! Railgun: a thread-per-core HTTP reverse proxy.
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod config;
 pub mod conn;
 pub mod cores;
