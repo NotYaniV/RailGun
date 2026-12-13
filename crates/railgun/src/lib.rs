@@ -5,4 +5,5 @@ pub mod config;
 pub mod cores;
 pub mod listener;
 pub mod metrics;
+pub mod pool;
 pub mod worker;
