@@ -95,30 +95,39 @@ impl Pool {
                     member: addr,
                 });
             }
-            match compio::time::timeout(self.connect_timeout, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => {
-                    let _ = stream.set_nodelay(true);
-                    self.mark_up(addr);
-                    return Ok(Upstream {
-                        stream,
-                        reused: false,
-                        member: addr,
-                    });
-                }
-                Ok(Err(e)) => {
-                    self.mark_down(addr);
-                    last_err = Some(e);
-                }
-                Err(_) => {
-                    self.mark_down(addr);
-                    last_err = Some(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "upstream connect timed out",
-                    ));
-                }
+            match self.connect(addr).await {
+                Ok(u) => return Ok(u),
+                Err(e) => last_err = Some(e),
             }
         }
         Err(last_err.unwrap_or_else(|| io::Error::other("no upstream member available")))
+    }
+
+    /// A new connection to `addr`, bypassing the idle list (used to retry a
+    /// request whose pooled connection turned out to be stale).
+    pub async fn connect(&self, addr: SocketAddr) -> io::Result<Upstream> {
+        match compio::time::timeout(self.connect_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                self.mark_up(addr);
+                Ok(Upstream {
+                    stream,
+                    reused: false,
+                    member: addr,
+                })
+            }
+            Ok(Err(e)) => {
+                self.mark_down(addr);
+                Err(e)
+            }
+            Err(_) => {
+                self.mark_down(addr);
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream connect timed out",
+                ))
+            }
+        }
     }
 
     /// Return a connection that finished an exchange cleanly.

@@ -5,12 +5,14 @@
 //! success it holds exactly the bytes read past the end of the body — the next
 //! pipelined message, or an origin's overrun.
 
+use std::cell::Cell;
 use std::io;
-use std::time::Duration;
+use std::pin::pin;
+use std::time::{Duration, Instant};
 
 use compio::BufResult;
 use compio::buf::IntoInner;
-use compio::io::{AsyncReadExt, AsyncWriteExt};
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use compio::net::TcpStream;
 use railgun_http::{BodyFraming, ChunkScanner};
 
@@ -68,11 +70,18 @@ pub async fn read_more(s: &mut TcpStream, buf: &mut Vec<u8>, t: Duration) -> io:
 
 /// Write all of `buf` to `s`, leaving `buf` empty (capacity kept).
 pub async fn write_all(s: &mut TcpStream, buf: &mut Vec<u8>, t: Duration) -> io::Result<()> {
+    let r = write_keep(s, buf, t).await;
+    buf.clear();
+    r
+}
+
+/// Write all of `buf` to `s`; `buf` keeps its contents unless the write
+/// timed out (so a request head can be replayed on a fresh connection).
+pub async fn write_keep(s: &mut TcpStream, buf: &mut Vec<u8>, t: Duration) -> io::Result<()> {
     let cap = buf.capacity();
     let b = std::mem::take(buf);
     match compio::time::timeout(t, s.write_all(b)).await {
-        Ok(BufResult(res, mut b)) => {
-            b.clear();
+        Ok(BufResult(res, b)) => {
             *buf = b;
             res
         }
@@ -176,5 +185,57 @@ pub async fn relay_body(
                 .await
                 .map_err(RelayError::dst)?;
         },
+    }
+}
+
+/// Copy bytes both ways between `a` and `b` (an upgraded connection) until
+/// either side closes or errors, then close both. `a_prefix` is written to `a`
+/// first and `b_prefix` to `b`: bytes already read past the 101 / the upgrade
+/// request. The tunnel ends once neither direction has moved for `idle`.
+pub async fn tunnel(
+    a: TcpStream,
+    b: TcpStream,
+    a_prefix: Vec<u8>,
+    b_prefix: Vec<u8>,
+    idle: Duration,
+    cap: usize,
+) {
+    let last = Cell::new(Instant::now());
+    let to_a = pin!(pump(&b, &a, a_prefix, cap, idle, &last));
+    let to_b = pin!(pump(&a, &b, b_prefix, cap, idle, &last));
+    // Whichever direction ends first ends the tunnel; dropping the other
+    // cancels its in-flight I/O, and both sockets close on return.
+    futures_util::future::select(to_a, to_b).await;
+}
+
+async fn pump(
+    mut src: &TcpStream,
+    mut dst: &TcpStream,
+    mut buf: Vec<u8>,
+    cap: usize,
+    idle: Duration,
+    last: &Cell<Instant>,
+) {
+    buf.reserve(cap.saturating_sub(buf.len()).max(1));
+    loop {
+        if !buf.is_empty() {
+            match compio::time::timeout(idle, dst.write_all(buf)).await {
+                Ok(BufResult(Ok(()), b)) => buf = b,
+                _ => return,
+            }
+            buf.clear();
+            last.set(Instant::now());
+        }
+        match compio::time::timeout(idle, src.read(buf)).await {
+            Ok(BufResult(Ok(n), b)) if n > 0 => {
+                buf = b;
+                last.set(Instant::now());
+            }
+            Ok(_) => return, // EOF or error
+            Err(_) if last.get().elapsed() >= idle => return,
+            // Quiet this way, but the other direction is live (one-way
+            // streams are normal): keep waiting.
+            Err(_) => buf = Vec::with_capacity(cap.max(1)),
+        }
     }
 }

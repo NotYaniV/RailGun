@@ -16,7 +16,7 @@ use railgun_http::{
 use crate::config::{SharedConfig, Snapshot};
 use crate::metrics::CoreMetrics;
 use crate::pool::{Pool, Upstream};
-use crate::relay::{read_more, relay_body, write_all};
+use crate::relay::{Side, read_more, relay_body, tunnel, write_all, write_keep};
 
 /// How long to wait for an origin's `100 Continue` before sending the body
 /// anyway (RFC 9110 10.1.1: a client may not wait indefinitely either).
@@ -176,12 +176,33 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
             Err(_) => return send_error(&mut down, &mut out, 502, t.write).await,
         };
         let mut ubuf = ctx.take_buf(snap.limits.copy_buffer.max(snap.limits.upstream_buffer));
-        let result = exchange(
+        let mut result = exchange(
             &mut down, &mut up, &req, is_head, &snap, &mut rbuf, &mut ubuf, &mut out,
         )
         .await;
+        if let Err(Fail::Retry) = result {
+            // The pooled connection was stale (the origin closed it while
+            // idle). `out` still holds the request head; replay it once on a
+            // fresh connection, which is never itself retried (`reused` is
+            // false).
+            ubuf.clear();
+            result = match ctx.pool.connect(up.member()).await {
+                Ok(fresh) => {
+                    up = fresh;
+                    exchange(
+                        &mut down, &mut up, &req, is_head, &snap, &mut rbuf, &mut ubuf, &mut out,
+                    )
+                    .await
+                }
+                Err(_) => Err(Fail::Status(502)),
+            };
+        }
         match result {
-            Ok(Done {
+            Ok(Done::Upgraded) => {
+                let cap = snap.limits.copy_buffer;
+                return tunnel(down, up.stream, ubuf, rbuf, t.idle, cap).await;
+            }
+            Ok(Done::Exchanged {
                 client_keep,
                 upstream_keep,
             }) => {
@@ -195,9 +216,9 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
                     return;
                 }
             }
-            Err(status) => {
+            Err(fail) => {
                 ctx.give_buf(ubuf);
-                if let Some(s) = status {
+                if let Fail::Status(s) = fail {
                     send_error(&mut down, &mut out, s, t.write).await;
                 }
                 return;
@@ -206,14 +227,26 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
     }
 }
 
-struct Done {
-    client_keep: bool,
-    upstream_keep: bool,
+enum Done {
+    Exchanged {
+        client_keep: bool,
+        upstream_keep: bool,
+    },
+    /// A 101 was forwarded: both connections now belong to a tunnel.
+    Upgraded,
+}
+
+enum Fail {
+    /// Nothing was sent to the client yet: answer with this status.
+    Status(u16),
+    /// The response was already started (or the client broke off): close.
+    Abort,
+    /// A reused upstream failed before any response byte, for a request that
+    /// is safe to replay: retry once on a fresh connection.
+    Retry,
 }
 
 /// One request/response exchange over an acquired upstream connection.
-/// `Err(Some(status))`: nothing was sent to the client yet, answer `status`.
-/// `Err(None)`: the response was already started; just close.
 #[allow(clippy::too_many_arguments)]
 async fn exchange(
     down: &mut TcpStream,
@@ -224,21 +257,29 @@ async fn exchange(
     rbuf: &mut Vec<u8>,
     ubuf: &mut Vec<u8>,
     out: &mut Vec<u8>,
-) -> Result<Done, Option<u16>> {
+) -> Result<Done, Fail> {
     let t = &snap.timeouts;
-    let upstream_status = |e: &io::Error| {
+    let has_body = !matches!(req.framing, BodyFraming::None | BodyFraming::Length(0));
+    // Replaying is safe only if the origin cannot have acted on the request:
+    // a reused connection, an idempotent method, no body (a streamed body is
+    // gone once relayed), and no response byte seen. A timeout is not
+    // retried: the origin may still be working on it.
+    let retryable = up.reused && req.idempotent && !has_body;
+    let upstream_fail = |e: &io::Error| {
         if e.kind() == io::ErrorKind::TimedOut {
-            504
+            Fail::Status(504)
+        } else if retryable {
+            Fail::Retry
         } else {
-            502
+            Fail::Status(502)
         }
     };
 
-    write_all(&mut up.stream, out, t.upstream)
+    // `write_keep`: on a stale connection the head is replayed from `out`.
+    write_keep(&mut up.stream, out, t.upstream)
         .await
-        .map_err(|e| Some(upstream_status(&e)))?;
+        .map_err(|e| upstream_fail(&e))?;
 
-    let has_body = !matches!(req.framing, BodyFraming::None | BodyFraming::Length(0));
     let mut early: Option<(usize, ResponseHead)> = None;
     let mut client_keep = req.keep_alive;
 
@@ -259,7 +300,9 @@ async fn exchange(
                 out.clear();
                 out.extend_from_slice(&ubuf[..n]);
                 ubuf.drain(..n);
-                write_all(down, out, t.write).await.map_err(|_| None)?;
+                write_all(down, out, t.write)
+                    .await
+                    .map_err(|_| Fail::Abort)?;
             }
             Head::Ok(n, h) => {
                 // Final response without wanting the body: the client's
@@ -269,8 +312,8 @@ async fn exchange(
             }
             // No 100 within EXPECT_WAIT: send the body anyway.
             Head::Io(e) if e.kind() == io::ErrorKind::TimedOut => {}
-            Head::Closed | Head::Err(_) => return Err(Some(502)),
-            Head::Io(e) => return Err(Some(upstream_status(&e))),
+            Head::Closed | Head::Err(_) => return Err(Fail::Status(502)),
+            Head::Io(e) => return Err(upstream_fail(&e)),
         }
     }
 
@@ -280,8 +323,8 @@ async fn exchange(
             relay_body(down, t.head, &mut up.stream, t.upstream, req.framing, rbuf).await
         {
             return Err(match e.side {
-                crate::relay::Side::Src => None, // client broke off its own request
-                crate::relay::Side::Dst => Some(upstream_status(&e.err)),
+                Side::Src => Fail::Abort, // client broke off its own request
+                Side::Dst => upstream_fail(&e.err),
             });
         }
     } else if early.is_some() && has_body {
@@ -303,19 +346,42 @@ async fn exchange(
             .await
             {
                 Head::Ok(n, h) => (n, h),
-                Head::Closed | Head::Err(_) => return Err(Some(502)),
-                Head::Io(e) => return Err(Some(upstream_status(&e))),
+                Head::Closed if retryable && ubuf.is_empty() => return Err(Fail::Retry),
+                Head::Closed | Head::Err(_) => return Err(Fail::Status(502)),
+                // A cut-off head (bytes seen, then EOF) is UnexpectedEof, so
+                // ubuf is non-empty only on errors that are never retried.
+                Head::Io(e) if ubuf.is_empty() => return Err(upstream_fail(&e)),
+                Head::Io(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    return Err(Fail::Status(504));
+                }
+                Head::Io(_) => return Err(Fail::Status(502)),
             },
         };
         if resp.informational() && resp.status != 101 {
             out.clear();
             out.extend_from_slice(&ubuf[..n]);
             ubuf.drain(..n);
-            write_all(down, out, t.write).await.map_err(|_| None)?;
+            write_all(down, out, t.write)
+                .await
+                .map_err(|_| Fail::Abort)?;
             continue;
         }
         break (n, resp);
     };
+
+    if resp.status == 101 {
+        // Only an upgrade the client asked for may be switched to.
+        if !req.upgrade || !resp.upgrade {
+            return Err(Fail::Status(502));
+        }
+        out.clear();
+        append_response_head(out, ubuf, &resp, false);
+        ubuf.drain(..n);
+        write_all(down, out, t.write)
+            .await
+            .map_err(|_| Fail::Abort)?;
+        return Ok(Done::Upgraded);
+    }
 
     let framing = resp.framing(if is_head { b"HEAD" } else { b"GET" });
     if framing == BodyFraming::UntilClose || !resp.keep_alive {
@@ -327,13 +393,15 @@ async fn exchange(
     out.clear();
     append_response_head(out, ubuf, &resp, !client_keep);
     ubuf.drain(..n);
-    write_all(down, out, t.write).await.map_err(|_| None)?;
+    write_all(down, out, t.write)
+        .await
+        .map_err(|_| Fail::Abort)?;
 
     relay_body(&mut up.stream, t.upstream, down, t.write, framing, ubuf)
         .await
-        .map_err(|_| None)?;
+        .map_err(|_| Fail::Abort)?;
 
-    Ok(Done {
+    Ok(Done::Exchanged {
         client_keep,
         upstream_keep,
     })
