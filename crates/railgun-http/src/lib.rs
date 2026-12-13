@@ -8,8 +8,10 @@
 
 mod fields;
 pub mod request;
+pub mod response;
 
 pub use request::{RequestHead, parse_request};
+pub use response::{ResponseHead, parse_response};
 
 /// Maximum header fields in one message head. More is rejected with 431.
 pub const MAX_HEADERS: usize = 64;
