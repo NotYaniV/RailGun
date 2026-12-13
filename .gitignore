@@ -33,3 +33,8 @@ bench-out/
 *.perf
 perf.data*
 .superpowers/
+
+# cargo-fuzz
+fuzz/corpus
+fuzz/artifacts
+fuzz/target

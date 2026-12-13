@@ -1,0 +1,19 @@
+[package]
+name = "railgun"
+description = "A thread-per-core io_uring HTTP reverse proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# io-uring + polling together select compio's fusion driver: io_uring when the
+# kernel and seccomp allow it, epoll otherwise.
+compio = { version = "0.19", default-features = false, features = ["runtime", "net", "io", "macros", "time", "io-uring", "polling"] }
+railgun-http = { path = "../railgun-http" }
+socket2 = { version = "0.6", features = ["all"] }
+rustix = { version = "1", features = ["net", "process", "thread"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+flume = "0.12"
+futures-util = "0.3"

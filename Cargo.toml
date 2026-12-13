@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.100"
+repository = "https://github.com/NotYaniV/RailGun"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
