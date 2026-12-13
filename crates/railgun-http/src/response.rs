@@ -9,6 +9,7 @@ use crate::{BodyFraming, HeadError, Header, MAX_HEADERS, Span};
 #[derive(Debug, Clone)]
 pub struct ResponseHead {
     pub status: u16,
+    pub reason: Span,
     pub minor_version: u8,
     pub headers: [Header; MAX_HEADERS],
     pub header_count: u8,
@@ -69,9 +70,14 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(usize, ResponseHead)>, HeadE
         check_field_value(reason.as_bytes()).map_err(|_| HeadError::BadStatusLine)?;
     }
     let minor_version = resp.version.unwrap_or_default();
+    let reason = match resp.reason {
+        Some(r) if !r.is_empty() => Span::of(buf, r.as_bytes()),
+        _ => Span::default(),
+    };
 
     let mut out = ResponseHead {
         status,
+        reason,
         minor_version,
         headers: [Header::default(); MAX_HEADERS],
         header_count: 0,

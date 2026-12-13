@@ -129,7 +129,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(usize, RequestHead)>, HeadErr
     }
     out.framing = match (chunked, content_length) {
         (true, _) => BodyFraming::Chunked,
-        (false, Some(n)) if n > 0 => BodyFraming::Length(n),
+        (false, Some(n)) => BodyFraming::Length(n),
         _ => BodyFraming::None,
     };
     out.keep_alive = !close && (minor_version >= 1 || keep_alive_tok);
@@ -372,9 +372,9 @@ mod tests {
     }
 
     #[test]
-    fn content_length_zero_is_no_body() {
+    fn explicit_content_length_zero_is_kept() {
         let h = ok("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n");
-        assert_eq!(h.framing, BodyFraming::None);
+        assert_eq!(h.framing, BodyFraming::Length(0));
     }
 
     #[test]

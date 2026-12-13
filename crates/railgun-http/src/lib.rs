@@ -10,10 +10,12 @@ pub mod chunked;
 mod fields;
 pub mod request;
 pub mod response;
+pub mod serialize;
 
 pub use chunked::ChunkScanner;
 pub use request::{RequestHead, parse_request};
 pub use response::{ResponseHead, parse_response};
+pub use serialize::{append_error_response, append_request_head, append_response_head};
 
 /// Maximum header fields in one message head. More is rejected with 431.
 pub const MAX_HEADERS: usize = 64;
