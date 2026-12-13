@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 flume = "0.12"
 futures-util = "0.3"
+signal-hook = "0.4.6"
 
 [dev-dependencies]
 railgun-http = { path = "../railgun-http" }

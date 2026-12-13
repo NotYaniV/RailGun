@@ -5,9 +5,11 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use compio::net::TcpListener;
+use compio::net::{TcpListener, TcpStream};
 use compio::runtime::{Runtime, RuntimeBuilder};
+use futures_util::FutureExt;
 use futures_util::future::{Either, select};
 
 use crate::config::SharedConfig;
@@ -53,19 +55,40 @@ async fn accept_loop(
     metrics: Arc<CoreMetrics>,
     shutdown: flume::Receiver<()>,
 ) {
+    // A second handle on the same socket, for the nonblocking drain below.
+    let queued = listener.try_clone().expect("clone listener");
     let listener = TcpListener::from_std(listener).expect("adopt listener");
-    let ctx = CoreCtx::new(config, metrics.clone());
-    let mut stop = std::pin::pin!(shutdown.recv_async());
+    let mut drain = shutdown.into_recv_async().shared();
+    let ctx = CoreCtx::new(config, metrics.clone(), drain.clone());
     loop {
         let accept = std::pin::pin!(listener.accept());
-        match select(accept, stop.as_mut()).await {
+        match select(accept, &mut drain).await {
             Either::Left((Ok((stream, _)), _)) => {
                 bump(&metrics.accepts, 1);
                 let _ = stream.set_nodelay(true);
                 compio::runtime::spawn(serve(stream, ctx.clone())).detach();
             }
             Either::Left((Err(_), _)) => continue,
-            Either::Right(_) => return,
+            Either::Right(_) => break,
         }
+    }
+
+    // Drain: stop accepting, but serve connections the kernel already queued
+    // on this listener (closing it would reset them), then close it.
+    ctx.start_drain();
+    if queued.set_nonblocking(true).is_ok() {
+        while let Ok((s, _)) = queued.accept() {
+            bump(&metrics.accepts, 1);
+            if let Ok(stream) = TcpStream::from_std(s) {
+                let _ = stream.set_nodelay(true);
+                compio::runtime::spawn(serve(stream, ctx.clone())).detach();
+            }
+        }
+    }
+    drop(queued);
+    drop(listener);
+    // In-flight exchanges finish; idle keepalive connections close at once.
+    while ctx.active() > 0 {
+        compio::time::sleep(Duration::from_millis(10)).await;
     }
 }

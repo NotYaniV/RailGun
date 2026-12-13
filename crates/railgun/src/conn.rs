@@ -1,13 +1,14 @@
 //! The downstream connection: an HTTP/1.1 keepalive loop, one exchange at a
 //! time, written as straight-line async code on its owning core.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use compio::net::TcpStream;
+use futures_util::future::{Either, Shared, select};
 use railgun_http::{
     BodyFraming, HeadError, RequestHead, ResponseHead, append_error_response, append_request_head,
     append_response_head, parse_request, parse_response,
@@ -22,6 +23,9 @@ use crate::relay::{Side, read_more, relay_body, tunnel, write_all, write_keep};
 /// anyway (RFC 9110 10.1.1: a client may not wait indefinitely either).
 const EXPECT_WAIT: Duration = Duration::from_secs(1);
 
+/// Resolves when the worker starts draining; cloned into each idle wait.
+pub type DrainSignal = Shared<flume::r#async::RecvFut<'static, ()>>;
+
 /// Per-core state shared by every connection task on that core.
 pub struct CoreCtx {
     pub pool: Pool,
@@ -32,10 +36,26 @@ pub struct CoreCtx {
     pub snapshot: RefCell<Rc<Arc<Snapshot>>>,
     pub metrics: Arc<CoreMetrics>,
     bufs: RefCell<Vec<Vec<u8>>>,
+    drain: DrainSignal,
+    draining: Cell<bool>,
+    active: Cell<usize>,
+}
+
+/// Counts a connection task as active for as long as it lives.
+struct ActiveGuard<'a>(&'a CoreCtx);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active.set(self.0.active.get() - 1);
+    }
 }
 
 impl CoreCtx {
-    pub fn new(shared: Arc<SharedConfig>, metrics: Arc<CoreMetrics>) -> Rc<CoreCtx> {
+    pub fn new(
+        shared: Arc<SharedConfig>,
+        metrics: Arc<CoreMetrics>,
+        drain: DrainSignal,
+    ) -> Rc<CoreCtx> {
         let snap = shared.current();
         let pool = Pool::new(
             snap.limits.max_idle_per_member,
@@ -48,7 +68,20 @@ impl CoreCtx {
             snapshot: RefCell::new(Rc::new(snap)),
             metrics,
             bufs: RefCell::default(),
+            drain,
+            draining: Cell::new(false),
+            active: Cell::new(0),
         })
+    }
+
+    /// Stop keeping connections alive: each closes after its current exchange.
+    pub fn start_drain(&self) {
+        self.draining.set(true);
+    }
+
+    /// Connection tasks still running on this core.
+    pub fn active(&self) -> usize {
+        self.active.get()
     }
 
     /// The snapshot for the next exchange, picking up a reload if one landed.
@@ -143,23 +176,38 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
     let mut rbuf: Vec<u8> = Vec::with_capacity(read_cap);
     let mut out: Vec<u8> = Vec::with_capacity(4096);
     let m = &*ctx.metrics;
+    ctx.active.set(ctx.active.get() + 1);
+    let _active = ActiveGuard(&ctx);
     let mut first = true;
     loop {
         let snap = ctx.snapshot();
         let t = &snap.timeouts;
         let idle = if first { t.head } else { t.idle };
+        // An idle keepalive connection (no byte of a next request yet) is
+        // closed as soon as the worker drains. A new connection's first
+        // request is always served.
+        let drainable = !first && rbuf.is_empty();
         first = false;
 
-        let (hlen, req) = match read_head(
-            &mut down,
-            &mut rbuf,
-            snap.limits.read_buffer,
-            idle,
-            t.head,
-            parse_request,
-        )
-        .await
-        {
+        let head = {
+            let head = std::pin::pin!(read_head(
+                &mut down,
+                &mut rbuf,
+                snap.limits.read_buffer,
+                idle,
+                t.head,
+                parse_request,
+            ));
+            if drainable {
+                match select(head, ctx.drain.clone()).await {
+                    Either::Left((h, _)) => h,
+                    Either::Right(_) => return,
+                }
+            } else {
+                head.await
+            }
+        };
+        let (hlen, req) = match head {
             Head::Ok(n, h) => (n, h),
             Head::Closed | Head::Io(_) => return,
             Head::Err(e) => return send_error(&mut down, &mut out, e.status(), t.write, m).await,
@@ -234,7 +282,7 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
                     ctx.pool.release(up);
                 }
                 ctx.give_buf(ubuf);
-                if !client_keep {
+                if !client_keep || ctx.draining.get() {
                     return;
                 }
             }
