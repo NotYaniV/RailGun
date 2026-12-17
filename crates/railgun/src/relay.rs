@@ -118,31 +118,73 @@ async fn write_prefix(
     }
 }
 
-/// Relay one body of `framing` from `src` to `dst`; returns the bytes written
-/// to `dst` (chunk framing included).
+/// Write `buf[..k]` (removing it from `buf`), preceded by `head` if any:
+/// one write for a head and the body bytes read along with it.
+async fn send(
+    s: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    k: usize,
+    head: &mut Vec<u8>,
+    t: Duration,
+) -> io::Result<()> {
+    if head.is_empty() {
+        return write_prefix(s, buf, k, t).await;
+    }
+    head.extend_from_slice(&buf[..k]);
+    buf.drain(..k);
+    write_all(s, head, t).await
+}
+
+/// How a chunked body is passed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chunks {
+    /// Framing and all, as received.
+    Keep,
+    /// Payload only (for an HTTP/1.0 client; the caller ends it by closing).
+    Decode,
+}
+
+/// Relay one body of `framing` from `src` to `dst`; returns the body bytes
+/// written to `dst` (chunk framing included unless decoding).
+///
+/// `head` (a message head not yet written, or empty) goes out with the first
+/// body bytes in one write; if no body bytes are buffered yet it is written
+/// first on its own, so the head is never held back waiting on the body.
+#[allow(clippy::too_many_arguments)]
 pub async fn relay_body(
     src: &mut TcpStream,
     src_timeout: Duration,
     dst: &mut TcpStream,
     dst_timeout: Duration,
     framing: BodyFraming,
+    chunks: Chunks,
+    head: &mut Vec<u8>,
     buf: &mut Vec<u8>,
 ) -> Result<u64, RelayError> {
+    let no_body = matches!(framing, BodyFraming::None | BodyFraming::Length(0));
+    if !head.is_empty() && (buf.is_empty() || no_body) {
+        write_all(dst, head, dst_timeout)
+            .await
+            .map_err(RelayError::dst)?;
+    }
+    let fill = async |src: &mut TcpStream, buf: &mut Vec<u8>| -> Result<usize, RelayError> {
+        if !buf.is_empty() {
+            return Ok(buf.len());
+        }
+        read_more(src, buf, src_timeout)
+            .await
+            .map_err(RelayError::src)
+    };
     match framing {
         BodyFraming::None | BodyFraming::Length(0) => Ok(0),
         BodyFraming::Length(n) => {
             let mut remaining = n;
             loop {
-                if buf.is_empty()
-                    && read_more(src, buf, src_timeout)
-                        .await
-                        .map_err(RelayError::src)?
-                        == 0
-                {
+                if fill(src, buf).await? == 0 {
                     return Err(RelayError::src(io::ErrorKind::UnexpectedEof.into()));
                 }
                 let k = (buf.len() as u64).min(remaining) as usize;
-                write_prefix(dst, buf, k, dst_timeout)
+                send(dst, buf, k, head, dst_timeout)
                     .await
                     .map_err(RelayError::dst)?;
                 remaining -= k as u64;
@@ -153,23 +195,37 @@ pub async fn relay_body(
         }
         BodyFraming::Chunked => {
             let mut scanner = ChunkScanner::default();
+            let mut decoded = Vec::new();
             let mut sent = 0u64;
             loop {
-                if buf.is_empty()
-                    && read_more(src, buf, src_timeout)
-                        .await
-                        .map_err(RelayError::src)?
-                        == 0
-                {
+                if fill(src, buf).await? == 0 {
                     return Err(RelayError::src(io::ErrorKind::UnexpectedEof.into()));
                 }
-                let (used, done) = scanner.scan(buf).map_err(|e| {
+                let bad = |e| {
                     RelayError::src(io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))
-                })?;
-                write_prefix(dst, buf, used, dst_timeout)
-                    .await
-                    .map_err(RelayError::dst)?;
-                sent += used as u64;
+                };
+                let done = match chunks {
+                    Chunks::Keep => {
+                        let (used, done) = scanner.scan(buf).map_err(bad)?;
+                        send(dst, buf, used, head, dst_timeout)
+                            .await
+                            .map_err(RelayError::dst)?;
+                        sent += used as u64;
+                        done
+                    }
+                    Chunks::Decode => {
+                        let (used, done) = scanner.decode(buf, &mut decoded).map_err(bad)?;
+                        buf.drain(..used);
+                        sent += decoded.len() as u64;
+                        if !decoded.is_empty() || (done && !head.is_empty()) {
+                            let k = decoded.len();
+                            send(dst, &mut decoded, k, head, dst_timeout)
+                                .await
+                                .map_err(RelayError::dst)?;
+                        }
+                        done
+                    }
+                };
                 if done {
                     return Ok(sent);
                 }
@@ -178,16 +234,12 @@ pub async fn relay_body(
         BodyFraming::UntilClose => {
             let mut sent = 0u64;
             loop {
-                if buf.is_empty()
-                    && read_more(src, buf, src_timeout)
-                        .await
-                        .map_err(RelayError::src)?
-                        == 0
-                {
+                if fill(src, buf).await? == 0 {
                     return Ok(sent);
                 }
                 sent += buf.len() as u64;
-                write_all(dst, buf, dst_timeout)
+                let k = buf.len();
+                send(dst, buf, k, head, dst_timeout)
                     .await
                     .map_err(RelayError::dst)?;
             }
@@ -199,6 +251,11 @@ pub async fn relay_body(
 /// either side closes or errors, then close both. `a_prefix` is written to `a`
 /// first and `b_prefix` to `b`: bytes already read past the 101 / the upgrade
 /// request. The tunnel ends once neither direction has moved for `idle`.
+///
+/// The idle limit is one watchdog, not a timeout on each read: cancelling an
+/// in-flight read is not reliable under io_uring (a completion that already
+/// landed is discarded), so a per-read timeout could silently drop bytes.
+/// Reads are only cancelled when the whole tunnel ends.
 pub async fn tunnel(
     a: TcpStream,
     b: TcpStream,
@@ -208,11 +265,21 @@ pub async fn tunnel(
     cap: usize,
 ) {
     let last = Cell::new(Instant::now());
-    let to_a = pin!(pump(&b, &a, a_prefix, cap, idle, &last));
-    let to_b = pin!(pump(&a, &b, b_prefix, cap, idle, &last));
+    let to_a = pin!(pump(&b, &a, a_prefix, cap, &last));
+    let to_b = pin!(pump(&a, &b, b_prefix, cap, &last));
     // Whichever direction ends first ends the tunnel; dropping the other
     // cancels its in-flight I/O, and both sockets close on return.
-    futures_util::future::select(to_a, to_b).await;
+    let pumps = futures_util::future::select(to_a, to_b);
+    let watchdog = pin!(async {
+        loop {
+            let left = (last.get() + idle).saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            compio::time::sleep(left).await;
+        }
+    });
+    futures_util::future::select(pumps, watchdog).await;
 }
 
 async fn pump(
@@ -220,29 +287,24 @@ async fn pump(
     mut dst: &TcpStream,
     mut buf: Vec<u8>,
     cap: usize,
-    idle: Duration,
     last: &Cell<Instant>,
 ) {
     buf.reserve(cap.saturating_sub(buf.len()).max(1));
     loop {
         if !buf.is_empty() {
-            match compio::time::timeout(idle, dst.write_all(buf)).await {
-                Ok(BufResult(Ok(()), b)) => buf = b,
+            match dst.write_all(buf).await {
+                BufResult(Ok(()), b) => buf = b,
                 _ => return,
             }
             buf.clear();
             last.set(Instant::now());
         }
-        match compio::time::timeout(idle, src.read(buf)).await {
-            Ok(BufResult(Ok(n), b)) if n > 0 => {
+        match src.read(buf).await {
+            BufResult(Ok(n), b) if n > 0 => {
                 buf = b;
                 last.set(Instant::now());
             }
-            Ok(_) => return, // EOF or error
-            Err(_) if last.get().elapsed() >= idle => return,
-            // Quiet this way, but the other direction is live (one-way
-            // streams are normal): keep waiting.
-            Err(_) => buf = Vec::with_capacity(cap.max(1)),
+            _ => return, // EOF or error
         }
     }
 }

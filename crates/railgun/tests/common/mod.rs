@@ -50,7 +50,7 @@ pub fn start_proxy_with(config_toml: &str, workers: usize, sample_every: u64) ->
         metrics.push(m.clone());
         // CPU 0 for every worker keeps tests independent of the host's cores.
         let _ = i;
-        handles.push(spawn_worker(0, l, config.clone(), m).unwrap());
+        handles.push(spawn_worker(Some(0), l, config.clone(), m).unwrap());
     }
     TestProxy {
         addr,

@@ -29,20 +29,22 @@ pub fn driver_name() -> &'static str {
     }
 }
 
+/// `cpu`: pin the worker to this CPU, or `None` to let the scheduler place it.
 pub fn spawn_worker(
-    cpu: usize,
+    cpu: Option<usize>,
     listener: std::net::TcpListener,
     config: Arc<SharedConfig>,
     metrics: Arc<CoreMetrics>,
 ) -> io::Result<WorkerHandle> {
     let (tx, rx) = flume::bounded::<()>(1);
     let join = std::thread::Builder::new()
-        .name(format!("railgun-w{cpu}"))
+        .name("railgun-worker".into())
         .spawn(move || {
-            let rt = RuntimeBuilder::new()
-                .thread_affinity(HashSet::from([cpu]))
-                .build()
-                .expect("build worker runtime");
+            let mut b = RuntimeBuilder::new();
+            if let Some(cpu) = cpu {
+                b.thread_affinity(HashSet::from([cpu]));
+            }
+            let rt = b.build().expect("build worker runtime");
             rt.block_on(accept_loop(listener, config, metrics, rx));
         })?;
     Ok(WorkerHandle { join, shutdown: tx })

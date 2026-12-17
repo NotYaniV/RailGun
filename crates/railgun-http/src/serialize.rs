@@ -38,13 +38,25 @@ const HOP_BY_HOP: &[&[u8]] = &[
 pub fn append_request_head(dst: &mut Vec<u8>, buf: &[u8], req: &RequestHead) {
     dst.extend_from_slice(req.method.get(buf));
     dst.push(b' ');
-    dst.extend_from_slice(req.target.get(buf));
-    dst.extend_from_slice(b" HTTP/1.1\r\n");
+    let target = req.target.get(buf);
+    // Origin form of an absolute-form target with no path: "/" (or "/?q").
+    if target.first().is_none_or(|&c| c == b'?') {
+        dst.push(b'/');
+    }
+    dst.extend_from_slice(target);
+    dst.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    // Host comes from the parse (the vhost the proxy routed on), never from
+    // the header list, which a `Connection: Host` could strip.
+    dst.extend_from_slice(req.host.get(buf));
+    dst.extend_from_slice(b"\r\n");
 
     let headers = req.headers();
     for h in headers {
         let name = h.name.get(buf);
-        if name.eq_ignore_ascii_case(b"content-length") || skip(name, buf, headers) {
+        if name.eq_ignore_ascii_case(b"content-length")
+            || name.eq_ignore_ascii_case(b"host")
+            || skip(name, buf, headers)
+        {
             continue;
         }
         push_header(dst, buf, h);
@@ -73,10 +85,23 @@ pub fn append_request_head(dst: &mut Vec<u8>, buf: &[u8], req: &RequestHead) {
 
 /// Serialise `resp` (parsed from `buf`) for the downstream hop.
 ///
-/// Content-Length is copied (a HEAD response keeps it, the client is entitled
-/// to see it); `Transfer-Encoding: chunked` is re-emitted from the parse. A
-/// 101 upgrade is copied verbatim so `Connection`/`Upgrade` survive.
+/// Framing is re-emitted from the parse: `Content-Length` as parsed (a HEAD
+/// response keeps it, the client is entitled to see it) and
+/// `Transfer-Encoding: chunked`, so a `Connection` header naming either
+/// cannot strip the framing the proxy relays by. A 101 upgrade is copied
+/// verbatim so `Connection`/`Upgrade` survive.
 pub fn append_response_head(dst: &mut Vec<u8>, buf: &[u8], resp: &ResponseHead, close: bool) {
+    response_head(dst, buf, resp, close, true);
+}
+
+/// The head for an HTTP/1.0 client of a chunked response: no
+/// Transfer-Encoding (1.0 has none, RFC 9112 6.1); the caller relays the
+/// decoded body and closes the connection to end it.
+pub fn append_response_head_dechunked(dst: &mut Vec<u8>, buf: &[u8], resp: &ResponseHead) {
+    response_head(dst, buf, resp, true, false);
+}
+
+fn response_head(dst: &mut Vec<u8>, buf: &[u8], resp: &ResponseHead, close: bool, te: bool) {
     dst.extend_from_slice(b"HTTP/1.1 ");
     push_u64(dst, u64::from(resp.status));
     dst.push(b' ');
@@ -91,19 +116,21 @@ pub fn append_response_head(dst: &mut Vec<u8>, buf: &[u8], resp: &ResponseHead, 
         dst.extend_from_slice(b"\r\n");
         return;
     }
-    let mut chunked = false;
     for h in headers {
         let name = h.name.get(buf);
-        if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            chunked = true;
-        }
-        if skip(name, buf, headers) {
+        if name.eq_ignore_ascii_case(b"content-length") || skip(name, buf, headers) {
             continue;
         }
         push_header(dst, buf, h);
     }
-    if chunked {
-        dst.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    if resp.chunked {
+        if te {
+            dst.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+    } else if let Some(n) = resp.content_length {
+        dst.extend_from_slice(b"Content-Length: ");
+        push_u64(dst, n);
+        dst.extend_from_slice(b"\r\n");
     }
     dst.extend_from_slice(if close {
         b"Connection: close\r\n\r\n".as_slice()

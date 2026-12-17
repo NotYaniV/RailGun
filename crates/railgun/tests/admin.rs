@@ -114,3 +114,19 @@ fn admin_routes() {
     );
     assert!(admin(addr, "garbage\r\n\r\n").starts_with("HTTP/1.1 400"));
 }
+
+#[test]
+fn silent_admin_client_does_not_block_healthz() {
+    let p = start_proxy(NO_ROUTES, 1);
+    let (tx, _rx) = flume::unbounded();
+    let (addr, _h) = serve_admin("127.0.0.1:0".parse().unwrap(), p.metrics.clone(), tx).unwrap();
+    let _silent = TcpStream::connect(addr).unwrap(); // connects, never sends
+    std::thread::sleep(Duration::from_millis(50));
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: a\r\n\r\n")
+        .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 200"), "healthz blocked: {out:?}");
+}

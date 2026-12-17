@@ -14,13 +14,13 @@ use compio::net::TcpStream;
 use futures_util::future::{Either, select};
 use railgun_http::{
     BodyFraming, HeadError, RequestHead, ResponseHead, append_error_response, append_request_head,
-    append_response_head, parse_request, parse_response,
+    append_response_head, append_response_head_dechunked, parse_request, parse_response,
 };
 
 use crate::config::{SharedConfig, Snapshot};
 use crate::metrics::{CoreMetrics, bump};
 use crate::pool::{Pool, Upstream};
-use crate::relay::{Side, read_more, relay_body, tunnel, write_all, write_keep};
+use crate::relay::{Chunks, Side, read_more, relay_body, tunnel, write_all, write_keep};
 
 /// How long to wait for an origin's `100 Continue` before sending the body
 /// anyway (RFC 9110 10.1.1: a client may not wait indefinitely either).
@@ -228,6 +228,27 @@ async fn read_head<H>(
     }
 }
 
+/// Read until `buf` holds `n` bytes (`n` within its capacity), all within
+/// `timeout`.
+async fn fill_to(
+    s: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    n: usize,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while buf.len() < n {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if read_more(s, buf, left).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(())
+}
+
 async fn send_error(
     down: &mut TcpStream,
     out: &mut Vec<u8>,
@@ -302,6 +323,25 @@ pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
         append_request_head(&mut out, &rbuf, &req);
         let is_head = req.method.get(&rbuf) == b"HEAD";
         rbuf.drain(..hlen);
+
+        // A body that fits the read buffer is read in full, under one
+        // deadline, before an upstream connection is taken: a client
+        // trickling it cannot hold an origin worker (NGINX's request
+        // buffering, for small bodies). Expect: 100-continue bodies are
+        // left to the origin's verdict.
+        if let BodyFraming::Length(n) = req.framing
+            && !req.expect_continue
+            && (rbuf.len() as u64) < n
+            && n <= rbuf.capacity() as u64
+        {
+            match fill_to(&mut down, &mut rbuf, n as usize, t.head).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    return send_error(&mut down, &mut out, 408, t.write, m).await;
+                }
+                Err(_) => return,
+            }
+        }
 
         let mut up = match ctx.pool.acquire(route, &snap.upstream(route).addrs).await {
             Ok(u) => u,
@@ -408,21 +448,31 @@ async fn exchange(
     // a reused connection, an idempotent method, no body (a streamed body is
     // gone once relayed), and no response byte seen. A timeout is not
     // retried: the origin may still be working on it.
-    let retryable = up.reused && req.idempotent && !has_body;
+    // A forwarded 1xx is a response byte seen: it clears this.
+    let retryable = Cell::new(up.reused && req.idempotent && !has_body);
     let upstream_fail = |e: &io::Error| {
         if e.kind() == io::ErrorKind::TimedOut {
             Fail::Status(504)
-        } else if retryable {
+        } else if retryable.get() {
             Fail::Retry
         } else {
             Fail::Status(502)
         }
     };
 
-    // `write_keep`: on a stale connection the head is replayed from `out`.
-    write_keep(&mut up.stream, out, t.upstream)
-        .await
-        .map_err(|e| upstream_fail(&e))?;
+    // HTTP/1.0 clients get no 1xx (RFC 9110 15.2) and no chunked framing.
+    let http10 = req.minor_version == 0;
+    // A body goes out in the same write as the head (by relay_body), unless
+    // the head must go first to await the origin's 100 Continue.
+    if !has_body || req.expect_continue {
+        // `write_keep`: on a stale connection the head is replayed from `out`.
+        write_keep(&mut up.stream, out, t.upstream)
+            .await
+            .map_err(|e| upstream_fail(&e))?;
+        if has_body {
+            out.clear(); // sent; never replayed (a body is not retryable)
+        }
+    }
 
     let mut early: Option<(usize, ResponseHead)> = None;
     let mut client_keep = req.keep_alive;
@@ -441,12 +491,13 @@ async fn exchange(
         .await
         {
             Head::Ok(n, h) if h.status == 100 => {
-                out.clear();
-                out.extend_from_slice(&ubuf[..n]);
+                if !http10 {
+                    out.extend_from_slice(&ubuf[..n]);
+                    write_all(down, out, t.write)
+                        .await
+                        .map_err(|_| Fail::Abort)?;
+                }
                 ubuf.drain(..n);
-                write_all(down, out, t.write)
-                    .await
-                    .map_err(|_| Fail::Abort)?;
             }
             Head::Ok(n, h) => {
                 // Final response without wanting the body: the client's
@@ -463,7 +514,19 @@ async fn exchange(
 
     let mut upstream_keep = true;
     if early.is_none() && has_body {
-        match relay_body(down, t.head, &mut up.stream, t.upstream, req.framing, rbuf).await {
+        let framing = req.framing;
+        match relay_body(
+            down,
+            t.head,
+            &mut up.stream,
+            t.upstream,
+            framing,
+            Chunks::Keep,
+            out,
+            rbuf,
+        )
+        .await
+        {
             Ok(n) => bump(&m.bytes_in, n),
             Err(e) => {
                 return Err(match e.side {
@@ -491,7 +554,7 @@ async fn exchange(
             .await
             {
                 Head::Ok(n, h) => (n, h),
-                Head::Closed if retryable && ubuf.is_empty() => return Err(Fail::Retry),
+                Head::Closed if retryable.get() && ubuf.is_empty() => return Err(Fail::Retry),
                 Head::Closed | Head::Err(_) => return Err(Fail::Status(502)),
                 // A cut-off head (bytes seen, then EOF) is UnexpectedEof, so
                 // ubuf is non-empty only on errors that are never retried.
@@ -503,12 +566,15 @@ async fn exchange(
             },
         };
         if resp.informational() && resp.status != 101 {
-            out.clear();
-            out.extend_from_slice(&ubuf[..n]);
+            if !http10 {
+                out.clear();
+                out.extend_from_slice(&ubuf[..n]);
+                write_all(down, out, t.write)
+                    .await
+                    .map_err(|_| Fail::Abort)?;
+                retryable.set(false);
+            }
             ubuf.drain(..n);
-            write_all(down, out, t.write)
-                .await
-                .map_err(|_| Fail::Abort)?;
             continue;
         }
         break (n, resp);
@@ -533,21 +599,39 @@ async fn exchange(
     if framing == BodyFraming::UntilClose || !resp.keep_alive {
         upstream_keep = false;
     }
-    if framing == BodyFraming::UntilClose {
+    // A 1.0 client cannot take chunked framing: send the payload and end it
+    // by closing.
+    let chunks = if http10 && framing == BodyFraming::Chunked {
+        Chunks::Decode
+    } else {
+        Chunks::Keep
+    };
+    if framing == BodyFraming::UntilClose || chunks == Chunks::Decode {
         client_keep = false;
     }
     out.clear();
-    append_response_head(out, ubuf, &resp, !client_keep);
+    if chunks == Chunks::Decode {
+        append_response_head_dechunked(out, ubuf, &resp);
+    } else {
+        append_response_head(out, ubuf, &resp, !client_keep);
+    }
     ubuf.drain(..n);
     m.response(resp.status);
     bump(&m.bytes_out, out.len() as u64);
-    write_all(down, out, t.write)
-        .await
-        .map_err(|_| Fail::Abort)?;
 
-    let body = relay_body(&mut up.stream, t.upstream, down, t.write, framing, ubuf)
-        .await
-        .map_err(|_| Fail::Abort)?;
+    // The head goes out with the first body bytes in one write.
+    let body = relay_body(
+        &mut up.stream,
+        t.upstream,
+        down,
+        t.write,
+        framing,
+        chunks,
+        out,
+        ubuf,
+    )
+    .await
+    .map_err(|_| Fail::Abort)?;
     bump(&m.bytes_out, body);
 
     Ok(Done::Exchanged {

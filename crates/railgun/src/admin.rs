@@ -1,21 +1,26 @@
 //! The admin endpoint, on the control thread (blocking std::net, never on a
 //! worker core): `GET /metrics`, `POST /reload`, `GET /healthz`.
 //!
-//! One connection at a time, `Connection: close`. It is meant for a scraper
-//! and an operator on a loopback or private address, not for traffic.
+//! A thread per connection (at most `MAX_CONNS`), each with an overall
+//! deadline, `Connection: close`: one slow or silent client cannot hold up a
+//! liveness probe. Meant for a scraper and an operator on a loopback or
+//! private address, not for traffic.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use railgun_http::parse_request;
 
 use crate::metrics::{CoreMetrics, render_prometheus};
 
 const MAX_HEAD: usize = 8192;
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Whole-connection deadline: request head in, response out.
+const DEADLINE: Duration = Duration::from_secs(2);
+const MAX_CONNS: usize = 16;
 
 /// Bind `addr` and serve the admin endpoint on a new thread. Returns the bound
 /// address (for port 0) and the thread handle.
@@ -29,11 +34,36 @@ pub fn serve_admin(
     let h = std::thread::Builder::new()
         .name("railgun-admin".into())
         .spawn(move || {
+            let cores = Arc::new(cores);
+            let live = Arc::new(AtomicUsize::new(0));
             for s in l.incoming().flatten() {
-                let _ = handle(s, &cores, &reload);
+                // Over the cap the connection is dropped: the deadline frees
+                // a slot within DEADLINE, so a probe retry gets through.
+                if live.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
+                    live.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+                // Frees the slot when the closure is dropped: after the
+                // connection, or at once if the thread fails to spawn.
+                let slot = Slot(live.clone());
+                let (cores, reload) = (cores.clone(), reload.clone());
+                let _ = std::thread::Builder::new()
+                    .name("railgun-admin-conn".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        let _ = handle(s, &cores, &reload);
+                    });
             }
         })?;
     Ok((bound, h))
+}
+
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn handle(
@@ -41,8 +71,11 @@ fn handle(
     cores: &[Arc<CoreMetrics>],
     reload: &flume::Sender<()>,
 ) -> io::Result<()> {
-    s.set_read_timeout(Some(IO_TIMEOUT))?;
-    s.set_write_timeout(Some(IO_TIMEOUT))?;
+    let deadline = Instant::now() + DEADLINE;
+    let left = || {
+        let d = deadline.saturating_duration_since(Instant::now());
+        (!d.is_zero()).then_some(d).ok_or(io::ErrorKind::TimedOut)
+    };
     let mut buf = vec![0u8; MAX_HEAD];
     let mut len = 0;
     let (status, ctype, body) = loop {
@@ -53,6 +86,7 @@ fn handle(
             Ok(None) if len < buf.len() => {}
             _ => break (400, "text/plain", "bad request\n".to_string()),
         }
+        s.set_read_timeout(Some(left()?))?;
         let n = s.read(&mut buf[len..])?;
         if n == 0 {
             return Ok(());
@@ -70,6 +104,7 @@ fn handle(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
+    s.set_write_timeout(Some(left()?))?;
     s.write_all(head.as_bytes())?;
     s.write_all(body.as_bytes())
 }

@@ -53,6 +53,21 @@ impl ChunkScanner {
 
     /// Scan `input`, returning bytes consumed and whether the body ended.
     pub fn scan(&mut self, input: &[u8]) -> Result<(usize, bool), HeadError> {
+        self.scan_with(input, |_| {})
+    }
+
+    /// `scan`, also appending the chunk payload bytes to `out` (for clients
+    /// that cannot take chunked framing).
+    pub fn decode(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(usize, bool), HeadError> {
+        self.scan_with(input, |data| out.extend_from_slice(data))
+    }
+
+    #[inline]
+    fn scan_with(
+        &mut self,
+        input: &[u8],
+        mut on_data: impl FnMut(&[u8]),
+    ) -> Result<(usize, bool), HeadError> {
         let mut n = 0;
         while n < input.len() {
             match self.state {
@@ -71,6 +86,7 @@ impl ChunkScanner {
                 }
                 State::Data(remain) => {
                     let take = remain.min((input.len() - n) as u64);
+                    on_data(&input[n..n + take as usize]);
                     n += take as usize;
                     self.state = if take == remain {
                         State::DataCrlf

@@ -122,9 +122,12 @@ fn run(args: Args) -> Result<ExitCode, String> {
         ));
     }
 
-    let cpus = usable_cpus();
+    let plan = usable_cpus();
+    let cpus = &plan.cpus;
     let workers = args.workers.or(snap.workers).unwrap_or(cpus.len()).max(1);
-    let pinned: Vec<usize> = (0..workers).map(|i| cpus[i % cpus.len()]).collect();
+    let pinned: Vec<Option<usize>> = (0..workers)
+        .map(|i| plan.pin.then(|| cpus[i % cpus.len()]))
+        .collect();
     let (listen, admin_addr) = (snap.listen, snap.admin);
     let shared = Arc::new(SharedConfig::new(snap));
     let sample_every = if args.instrument { args.sample_rate } else { 0 };

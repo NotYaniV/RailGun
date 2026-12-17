@@ -436,3 +436,71 @@ fn shutdown_with_many_idle_connections_completes() {
         "shutdown hung with idle connections"
     );
 }
+
+#[test]
+fn absolute_form_routes_by_authority_and_forwards_origin_form() {
+    let o = start_origin(|_| ok_response(b"x"));
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    // Host says one vhost, the target another: the target's authority wins
+    // (RFC 9112 3.2.2) and is what the origin sees, in origin form.
+    c.send(b"GET http://app.test/x?y=1 HTTP/1.1\r\nHost: other.test\r\n\r\n");
+    assert_eq!(c.read(b"GET").unwrap().status, 200);
+    c.send(b"GET HTTP://APP.TEST HTTP/1.1\r\nHost: app.test\r\n\r\n");
+    assert_eq!(c.read(b"GET").unwrap().status, 200);
+    let seen = o.requests();
+    assert_eq!(seen[0].target, b"/x?y=1");
+    let head = seen[0].head_str().to_ascii_lowercase();
+    assert!(
+        head.contains("host: app.test\r\n") && !head.contains("other.test"),
+        "{head}"
+    );
+    assert_eq!(seen[1].target, b"/");
+    // Userinfo in the authority is refused.
+    let mut c = Client::connect(p.addr);
+    c.send(b"GET http://evil@app.test/ HTTP/1.1\r\nHost: app.test\r\n\r\n");
+    assert_eq!(c.read(b"GET").unwrap().status, 400);
+}
+
+#[test]
+fn connection_host_does_not_strip_host() {
+    let o = start_origin(|_| ok_response(b"x"));
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: Host\r\n\r\n");
+    assert_eq!(c.read(b"GET").unwrap().status, 200);
+    let head = o.requests()[0].head_str().to_ascii_lowercase();
+    assert!(head.contains("host: app.test\r\n"), "{head}");
+}
+
+#[test]
+fn connection_content_length_does_not_strip_framing() {
+    let o = start_origin(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: Content-Length\r\n\r\nhello".to_vec()
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    let r = c.get("/").unwrap();
+    assert!(r.head.contains("Content-Length: 5"), "{}", r.head);
+    assert_eq!(r.body, b"hello");
+    assert_eq!(c.get("/").unwrap().body, b"hello");
+}
+
+#[test]
+fn http10_client_gets_dechunked_body_and_no_1xx() {
+    let o = start_origin(|_| {
+        b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec()
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    let mut c = Client::connect(p.addr);
+    c.send(b"GET / HTTP/1.0\r\nHost: app.test\r\nConnection: keep-alive\r\n\r\n");
+    let mut raw = Vec::new();
+    c.s.read_to_end(&mut raw).unwrap(); // the proxy must close to end the body
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 200"),
+        "1xx sent to an HTTP/1.0 client: {text}"
+    );
+    assert!(!text.to_ascii_lowercase().contains("chunked"), "{text}");
+    assert!(text.ends_with("\r\n\r\nhello world"), "{text}");
+}

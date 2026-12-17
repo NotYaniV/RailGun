@@ -29,7 +29,7 @@ The benchmark and stress harness lives in [bench/](bench/) (a separate Go module
 `bench/` against it on Linux with io_uring (`--require-io-uring`), then checks
 that SIGTERM drains and exits 0. Results are written to `bench/results/`.
 
-Run on 2026-12-13: Linux 6.8.0 (aarch64, 4-vCPU VM on a laptop), driver
+Run on 2026-12-13, re-run with 2 workers on 2026-12-17 after the R1 review fixes (same result): Linux 6.8.0 (aarch64, 4-vCPU VM on a laptop), driver
 `io_uring`, 2 workers and then 4 workers. Both runs: **47 results, 0 FAIL**,
 clean SIGTERM exit.
 

@@ -16,16 +16,38 @@ pub fn parse_cpu_max(contents: &str) -> Option<usize> {
     Some(quota.div_ceil(period).max(1) as usize)
 }
 
-/// CPU ids this process may run on, truncated to the cgroup quota.
-pub fn usable_cpus() -> Vec<usize> {
-    let mut cpus = affinity();
-    if let Some(quota) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
-        .ok()
-        .and_then(|s| parse_cpu_max(&s))
-    {
-        cpus.truncate(quota);
+/// How many workers to run, and on which CPUs to pin them.
+#[derive(Debug)]
+pub struct CpuPlan {
+    pub cpus: Vec<usize>,
+    /// Pin workers to `cpus`. False when a CPU quota, not the affinity mask,
+    /// sets the count: the quota is time on any CPU, and pinning every
+    /// replica on a node to CPUs 0..N would stack them on the same cores.
+    pub pin: bool,
+}
+
+pub fn plan_cpus(mut mask: Vec<usize>, quota: Option<usize>) -> CpuPlan {
+    match quota {
+        Some(q) if q < mask.len() => {
+            mask.truncate(q);
+            CpuPlan {
+                cpus: mask,
+                pin: false,
+            }
+        }
+        _ => CpuPlan {
+            cpus: mask,
+            pin: true,
+        },
     }
-    cpus
+}
+
+/// The CPUs this process may use: affinity mask and cgroup v2 quota.
+pub fn usable_cpus() -> CpuPlan {
+    let quota = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
+        .ok()
+        .and_then(|s| parse_cpu_max(&s));
+    plan_cpus(affinity(), quota)
 }
 
 #[cfg(target_os = "linux")]
@@ -62,8 +84,22 @@ mod tests {
     }
 
     #[test]
+    fn quota_sets_count_but_not_pinning() {
+        // docker --cpus=2 on an 8-core host: the mask is all 8 CPUs. Pinning
+        // to 0 and 1 would stack every replica on the same two cores.
+        let p = plan_cpus((0..8).collect(), Some(2));
+        assert_eq!(p.cpus.len(), 2);
+        assert!(!p.pin);
+        // A cpuset (narrowed mask) is honoured and pinned.
+        let p = plan_cpus(vec![4, 5], None);
+        assert_eq!((p.cpus, p.pin), (vec![4, 5], true));
+        let p = plan_cpus(vec![4, 5], Some(8));
+        assert_eq!((p.cpus, p.pin), (vec![4, 5], true));
+    }
+
+    #[test]
     fn usable_cpus_is_non_empty_and_unique() {
-        let cpus = usable_cpus();
+        let cpus = usable_cpus().cpus;
         assert!(!cpus.is_empty());
         let mut sorted = cpus.clone();
         sorted.dedup();

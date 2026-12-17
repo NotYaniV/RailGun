@@ -134,7 +134,31 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(usize, RequestHead)>, HeadErr
     };
     out.keep_alive = !close && (minor_version >= 1 || keep_alive_tok);
     out.upgrade = conn_upgrade && upgrade_val;
+    // Absolute form (RFC 9112 3.2.2): the target's authority is the host and
+    // Host is ignored, so routing and the origin agree on one vhost; the
+    // origin is sent the origin form.
+    if let Some((authority, path)) = absolute_form(target) {
+        if authority.is_empty() || authority.contains(&b'@') {
+            return Err(HeadError::BadRequestLine);
+        }
+        out.host = Span::of(buf, authority);
+        out.target = Span::of(buf, path);
+    }
     Ok(Some((end, out)))
+}
+
+/// Split an `http://` / `https://` target into (authority, rest). `rest` is
+/// empty or starts with `/` or `?`.
+fn absolute_form(target: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = [&b"http://"[..], b"https://"].iter().find_map(|scheme| {
+        let n = scheme.len();
+        (target.len() >= n && target[..n].eq_ignore_ascii_case(scheme)).then(|| &target[n..])
+    })?;
+    let end = rest
+        .iter()
+        .position(|&c| c == b'/' || c == b'?')
+        .unwrap_or(rest.len());
+    Some(rest.split_at(end))
 }
 
 #[cfg(test)]

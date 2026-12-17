@@ -166,11 +166,14 @@ impl Pool {
         let mut members = self.members.borrow_mut();
         let m = members.get_mut(&addr)?;
         while let Some((stream, since)) = m.idle.pop() {
-            if now.duration_since(since) < self.max_idle_time {
+            if now.duration_since(since) >= self.max_idle_time {
+                // Expired: everything older is expired too.
+                m.idle.clear();
+                break;
+            }
+            if usable(&stream) {
                 return Some(stream);
             }
-            // Expired: everything older is expired too.
-            m.idle.clear();
         }
         None
     }
@@ -192,4 +195,17 @@ impl Pool {
         };
         m.down_until = Some(Instant::now() + m.backoff);
     }
+}
+
+/// An idle connection is reusable only if nothing is waiting on it: EOF means
+/// the origin closed it while idle (reusing it would fail the request, and a
+/// POST cannot be retried), and stray bytes are an overrun of the previous
+/// response that would be read as the next one's. One non-blocking peek.
+fn usable(stream: &TcpStream) -> bool {
+    use rustix::net::{RecvFlags, recv};
+    let mut b = [0u8; 1];
+    matches!(
+        recv(stream, &mut b, RecvFlags::PEEK | RecvFlags::DONTWAIT),
+        Err(rustix::io::Errno::AGAIN)
+    )
 }

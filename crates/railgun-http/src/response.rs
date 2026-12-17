@@ -16,8 +16,8 @@ pub struct ResponseHead {
     pub keep_alive: bool,
     /// `101` with `Connection: upgrade` and a non-empty `Upgrade` header.
     pub upgrade: bool,
-    content_length: Option<u64>,
-    chunked: bool,
+    pub(crate) content_length: Option<u64>,
+    pub(crate) chunked: bool,
 }
 
 impl ResponseHead {
