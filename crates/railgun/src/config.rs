@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,11 +45,20 @@ pub struct Timeouts {
     pub pool_idle: Duration,
 }
 
+/// The TLS listener. The certificate and key are read when the configuration
+/// is, so a reload picks up renewed ones.
+#[derive(Debug, Clone)]
+pub struct Tls {
+    pub listen: SocketAddr,
+    pub config: Arc<rustls::ServerConfig>,
+}
+
 #[derive(Debug)]
 pub struct Snapshot {
     pub generation: u64,
     pub listen: SocketAddr,
     pub admin: SocketAddr,
+    pub tls: Option<Tls>,
     pub workers: Option<usize>,
     pub limits: Limits,
     pub timeouts: Timeouts,
@@ -63,6 +73,7 @@ pub struct ConfigError(pub String);
 #[serde(deny_unknown_fields)]
 struct File {
     server: ServerFile,
+    tls: Option<TlsFile>,
     #[serde(default)]
     upstream: Vec<UpstreamFile>,
     #[serde(default)]
@@ -79,6 +90,14 @@ struct ServerFile {
     listen: String,
     admin: String,
     workers: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TlsFile {
+    listen: String,
+    cert: PathBuf,
+    key: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -201,12 +220,21 @@ impl Snapshot {
                 return Err(ConfigError(format!("duplicate route host {:?}", r.host)));
             }
         }
+        let tls = match &f.tls {
+            Some(t) => Some(Tls {
+                listen: addr(&t.listen, "tls.listen")?,
+                config: crate::tls::load(&t.cert, &t.key)
+                    .map_err(|e| ConfigError(format!("tls: {e}")))?,
+            }),
+            None => None,
+        };
         let l = f.limits;
         let t = f.timeouts;
         Ok(Snapshot {
             generation,
             listen: addr(&f.server.listen, "server.listen")?,
             admin: addr(&f.server.admin, "server.admin")?,
+            tls,
             workers: f.server.workers,
             limits: Limits {
                 read_buffer: l.read_buffer,

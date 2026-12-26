@@ -11,6 +11,8 @@ use railgun::worker::{WorkerHandle, spawn_worker};
 
 pub struct TestProxy {
     pub addr: SocketAddr,
+    /// Meaningful only if the configuration has a `[tls]` section.
+    pub tls_addr: SocketAddr,
     pub config: Arc<SharedConfig>,
     pub metrics: Vec<Arc<CoreMetrics>>,
     workers: Vec<WorkerHandle>,
@@ -43,17 +45,24 @@ pub fn start_proxy_with(config_toml: &str, workers: usize, sample_every: u64) ->
     for _ in 1..workers {
         listeners.push(bind_reuseport(addr, 1024).unwrap());
     }
+    let mut tls_listeners = Vec::new();
+    let mut tls_addr = "127.0.0.1:0".parse().unwrap();
+    for _ in 0..workers {
+        let l = bind_reuseport(tls_addr, 1024).unwrap();
+        tls_addr = l.local_addr().unwrap();
+        tls_listeners.push(l);
+    }
     let mut handles = Vec::new();
     let mut metrics = Vec::new();
-    for (i, l) in listeners.into_iter().enumerate() {
+    for (l, tls) in listeners.into_iter().zip(tls_listeners) {
         let m = Arc::new(CoreMetrics::new(sample_every));
         metrics.push(m.clone());
         // CPU 0 for every worker keeps tests independent of the host's cores.
-        let _ = i;
-        handles.push(spawn_worker(Some(0), l, config.clone(), m).unwrap());
+        handles.push(spawn_worker(Some(0), l, Some(tls), config.clone(), m).unwrap());
     }
     TestProxy {
         addr,
+        tls_addr,
         config,
         metrics,
         workers: handles,

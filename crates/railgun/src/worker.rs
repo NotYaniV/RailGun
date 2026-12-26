@@ -11,10 +11,10 @@ use compio::driver::ProactorBuilder;
 use compio::net::{TcpListener, TcpStream};
 use compio::runtime::{CancelToken, Runtime, RuntimeBuilder, StreamExt as _};
 use futures_util::StreamExt as _;
-use futures_util::future::{Either, select};
+use futures_util::future::{OptionFuture, join3};
 
 use crate::config::SharedConfig;
-use crate::conn::{CoreCtx, serve};
+use crate::conn::{CoreCtx, serve, serve_tls};
 use crate::metrics::{CoreMetrics, bump};
 
 pub struct WorkerHandle {
@@ -55,10 +55,12 @@ pub fn driver_name() -> &'static str {
     }
 }
 
+/// Serve plaintext connections from `listener` and TLS ones from `tls`.
 /// `cpu`: pin the worker to this CPU, or `None` to let the scheduler place it.
 pub fn spawn_worker(
     cpu: Option<usize>,
     listener: std::net::TcpListener,
+    tls: Option<std::net::TcpListener>,
     config: Arc<SharedConfig>,
     metrics: Arc<CoreMetrics>,
 ) -> io::Result<WorkerHandle> {
@@ -67,62 +69,76 @@ pub fn spawn_worker(
         .name("railgun-worker".into())
         .spawn(move || {
             let rt = build_runtime(cpu).expect("build worker runtime");
-            rt.block_on(accept_loop(listener, config, metrics, rx));
+            rt.block_on(work(listener, tls, config, metrics, rx));
         })?;
     Ok(WorkerHandle { join, shutdown: tx })
 }
 
-async fn accept_loop(
+async fn work(
     listener: std::net::TcpListener,
+    tls: Option<std::net::TcpListener>,
     config: Arc<SharedConfig>,
     metrics: Arc<CoreMetrics>,
     shutdown: flume::Receiver<()>,
 ) {
+    let ctx = CoreCtx::new(config, metrics.clone());
+    let cancel = CancelToken::new();
+    let plain = accept_all(listener, cancel.clone(), |stream| {
+        bump(&metrics.accepts, 1);
+        compio::runtime::spawn(serve(stream, ctx.clone())).detach();
+    });
+    let tls = tls.map(|listener| {
+        accept_all(listener, cancel.clone(), |stream| {
+            bump(&metrics.accepts, 1);
+            compio::runtime::spawn(serve_tls(stream, ctx.clone())).detach();
+        })
+    });
+    // One waiter for the shutdown message: the only cross-thread wake. Idle
+    // connections are woken locally by `start_drain`.
+    let stop = async {
+        let _ = shutdown.recv_async().await;
+        ctx.start_drain();
+        cancel.clone().cancel();
+    };
+    join3(plain, OptionFuture::from(tls), stop).await;
+    // In-flight exchanges finish; idle keepalive connections close at once.
+    while ctx.active() > 0 {
+        compio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Hand every connection arriving on `listener` to `start` until `cancel`,
+/// then the ones that had already arrived by then, and close the listener.
+///
+/// TCP_NODELAY is inherited from the listener (see `bind_reuseport`).
+async fn accept_all(
+    listener: std::net::TcpListener,
+    cancel: CancelToken,
+    start: impl Fn(TcpStream),
+) {
     // A second handle on the same socket, for the nonblocking drain below.
     let queued = listener.try_clone().expect("clone listener");
     let listener = TcpListener::from_std(listener).expect("adopt listener");
-    let ctx = CoreCtx::new(config, metrics.clone());
-    // TCP_NODELAY is inherited from the listener (see `bind_reuseport`).
-    let start = |stream: TcpStream| {
-        bump(&metrics.accepts, 1);
-        compio::runtime::spawn(serve(stream, ctx.clone())).detach();
-    };
     // Multishot under io_uring: one submission yields every queued connection,
     // so a burst is accepted in one turn of the loop instead of one per turn.
-    let cancel = CancelToken::new();
     let mut incoming = std::pin::pin!(listener.incoming().with_cancel(cancel.clone()));
-    // One waiter for the shutdown message: the only cross-thread wake. Idle
-    // connections are woken locally by `start_drain`.
-    let mut stop = std::pin::pin!(shutdown.recv_async());
     loop {
-        match select(incoming.next(), stop.as_mut()).await {
-            Either::Left((Some(Ok(stream)), _)) => start(stream),
+        match incoming.next().await {
+            Some(Ok(stream)) => start(stream),
+            // Cancelled, and every connection the ring had accepted has been
+            // served (dropping the stream earlier would reset those).
+            _ if cancel.is_cancelled() => break,
             // EMFILE/ENFILE and friends: back off instead of spinning on an
             // accept that fails at once (NGINX pauses accepts similarly).
-            Either::Left((_, _)) => compio::time::sleep(Duration::from_millis(10)).await,
-            Either::Right(_) => break,
+            _ => compio::time::sleep(Duration::from_millis(10)).await,
         }
     }
-
-    // Drain: stop accepting, but serve every connection already accepted by
-    // the ring (dropping the stream would reset those), then the ones still
-    // queued on the listener (closing it would reset them), then close it.
-    ctx.start_drain();
-    cancel.cancel();
-    while let Some(Ok(stream)) = incoming.next().await {
-        start(stream);
-    }
+    // Serve what is still queued on the listener; closing it would reset them.
     if queued.set_nonblocking(true).is_ok() {
         while let Ok((s, _)) = queued.accept() {
             if let Ok(stream) = TcpStream::from_std(s) {
                 start(stream);
             }
         }
-    }
-    drop(queued);
-    drop(listener);
-    // In-flight exchanges finish; idle keepalive connections close at once.
-    while ctx.active() > 0 {
-        compio::time::sleep(Duration::from_millis(10)).await;
     }
 }

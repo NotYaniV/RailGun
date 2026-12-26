@@ -18,6 +18,8 @@ toml = "1"
 flume = "0.12"
 futures-util = "0.3"
 signal-hook = "0.4.6"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 
 [dev-dependencies]
 railgun-http = { path = "../railgun-http" }
+rcgen = "0.14"

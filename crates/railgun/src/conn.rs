@@ -20,9 +20,8 @@ use railgun_http::{
 use crate::config::{SharedConfig, Snapshot};
 use crate::metrics::{CoreMetrics, bump};
 use crate::pool::{Pool, Upstream};
-use crate::relay::{
-    Chunks, Side, read_more, relay_body, tunnel, write_all, write_keep, write_last,
-};
+use crate::relay::{Chunks, Duplex, Io, Side, relay_body, tunnel, write_keep};
+use crate::tls::TlsStream;
 
 /// How long to wait for an origin's `100 Continue` before sending the body
 /// anyway (RFC 9110 10.1.1: a client may not wait indefinitely either).
@@ -205,7 +204,7 @@ type ParseFn<H> = fn(&[u8]) -> Result<Option<(usize, H)>, HeadError>;
 /// a deadline for the whole head from then on, so a client trickling one byte
 /// at a time cannot hold the connection (slowloris).
 async fn read_head<H>(
-    s: &mut TcpStream,
+    s: &mut impl Io,
     buf: &mut Vec<u8>,
     limit: usize,
     first_byte_timeout: Duration,
@@ -234,7 +233,7 @@ async fn read_head<H>(
             }
             left
         };
-        match read_more(s, buf, t).await {
+        match s.read_more(buf, t).await {
             Ok(0) if buf.is_empty() => return Head::Closed,
             Ok(0) => return Head::Io(io::ErrorKind::UnexpectedEof.into()),
             Ok(_) => {}
@@ -246,7 +245,7 @@ async fn read_head<H>(
 /// Read until `buf` holds `n` bytes (`n` within its capacity), all within
 /// `timeout`.
 async fn fill_to(
-    s: &mut TcpStream,
+    s: &mut impl Io,
     buf: &mut Vec<u8>,
     n: usize,
     timeout: Duration,
@@ -257,7 +256,7 @@ async fn fill_to(
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        if read_more(s, buf, left).await? == 0 {
+        if s.read_more(buf, left).await? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
@@ -266,7 +265,7 @@ async fn fill_to(
 
 /// Answer with an error; the connection is closed after it.
 async fn send_error(
-    down: &mut TcpStream,
+    down: &mut impl Io,
     out: &mut Vec<u8>,
     status: u16,
     t: Duration,
@@ -276,7 +275,7 @@ async fn send_error(
     append_error_response(out, status);
     m.response(status);
     bump(&m.bytes_out, out.len() as u64);
-    let _ = write_last(down, out, t).await;
+    let _ = down.write_last(out, t).await;
 }
 
 /// Serve one downstream connection until it closes or must be closed.
@@ -285,29 +284,44 @@ async fn send_error(
 /// a drain must also wait for tasks spawned but not yet run.
 pub fn serve(down: TcpStream, ctx: Rc<CoreCtx>) -> impl Future<Output = ()> {
     let active = ActiveGuard::new(ctx);
+    async move { with_buffers(down, &active.0).await }
+}
+
+/// [`serve`] for a connection accepted on the TLS listener.
+pub fn serve_tls(down: TcpStream, ctx: Rc<CoreCtx>) -> impl Future<Output = ()> {
+    let active = ActiveGuard::new(ctx);
     async move {
-        let ctx = &*active.0;
-        let read_cap = ctx.snapshot.borrow().limits.read_buffer;
-        let recycled = ctx.conn_bufs.borrow_mut().pop();
-        let (mut rbuf, mut out) = match recycled {
-            // Exactly: the capacity bounds a request head and a buffered body.
-            Some((r, o)) if r.capacity() == read_cap => (r, o),
-            _ => (Vec::with_capacity(read_cap), Vec::with_capacity(OUT_BUF)),
-        };
-        run(down, ctx, &mut rbuf, &mut out).await;
-        // One that grew carrying a large first write is not worth keeping.
-        if out.capacity() <= 2 * OUT_BUF {
-            rbuf.clear();
-            out.clear();
-            let mut bufs = ctx.conn_bufs.borrow_mut();
-            if bufs.len() < 64 {
-                bufs.push((rbuf, out));
-            }
+        let snap = active.0.snapshot();
+        let Some(tls) = &snap.tls else { return };
+        let accepted = TlsStream::accept(down, tls.config.clone(), snap.timeouts.head).await;
+        drop(snap);
+        if let Ok(down) = accepted {
+            with_buffers(down, &active.0).await;
         }
     }
 }
 
-async fn run(mut down: TcpStream, ctx: &CoreCtx, rbuf: &mut Vec<u8>, out: &mut Vec<u8>) {
+async fn with_buffers(down: impl Io + Duplex, ctx: &CoreCtx) {
+    let read_cap = ctx.snapshot.borrow().limits.read_buffer;
+    let recycled = ctx.conn_bufs.borrow_mut().pop();
+    let (mut rbuf, mut out) = match recycled {
+        // Exactly: the capacity bounds a request head and a buffered body.
+        Some((r, o)) if r.capacity() == read_cap => (r, o),
+        _ => (Vec::with_capacity(read_cap), Vec::with_capacity(OUT_BUF)),
+    };
+    run(down, ctx, &mut rbuf, &mut out).await;
+    // One that grew carrying a large first write is not worth keeping.
+    if out.capacity() <= 2 * OUT_BUF {
+        rbuf.clear();
+        out.clear();
+        let mut bufs = ctx.conn_bufs.borrow_mut();
+        if bufs.len() < 64 {
+            bufs.push((rbuf, out));
+        }
+    }
+}
+
+async fn run(mut down: impl Io + Duplex, ctx: &CoreCtx, rbuf: &mut Vec<u8>, out: &mut Vec<u8>) {
     let m = &*ctx.metrics;
     let mut first = true;
     loop {
@@ -470,7 +484,7 @@ enum Fail {
 /// One request/response exchange over an acquired upstream connection.
 #[allow(clippy::too_many_arguments)]
 async fn exchange(
-    down: &mut TcpStream,
+    down: &mut impl Io,
     up: &mut Upstream,
     req: &RequestHead,
     is_head: bool,
@@ -531,7 +545,7 @@ async fn exchange(
             Head::Ok(n, h) if h.status == 100 => {
                 if !http10 {
                     out.extend_from_slice(&ubuf[..n]);
-                    write_all(down, out, t.write)
+                    down.write_buf(out, t.write)
                         .await
                         .map_err(|_| Fail::Abort)?;
                 }
@@ -608,7 +622,7 @@ async fn exchange(
             if !http10 {
                 out.clear();
                 out.extend_from_slice(&ubuf[..n]);
-                write_all(down, out, t.write)
+                down.write_buf(out, t.write)
                     .await
                     .map_err(|_| Fail::Abort)?;
                 retryable.set(false);
@@ -628,7 +642,7 @@ async fn exchange(
         append_response_head(out, ubuf, &resp, false);
         ubuf.drain(..n);
         bump(&m.bytes_out, out.len() as u64);
-        write_all(down, out, t.write)
+        down.write_buf(out, t.write)
             .await
             .map_err(|_| Fail::Abort)?;
         return Ok(Done::Upgraded);
