@@ -26,7 +26,11 @@ WORKLOADS = {
     "W3": (1024, 64, "-H 'Connection: close'"),
     "W4": (1048576, 16, ""),
 }
+# The same over TLS 1.3. T3 is one full handshake per request.
+WORKLOADS |= {w.replace("W", "T"): v for w, v in WORKLOADS.items()}
+TLS_PORT = {"nginx": 8443, "railgun": 8444, "base": 8445}
 SELECTED = ENV("WORKLOADS", "W1,W3,W4").split(",")
+TLS = any(w.startswith("T") for w in [*SELECTED, PROFILE.split(":")[-1]])
 
 
 def sh(cmd, timeout=DUR + 30):
@@ -37,21 +41,47 @@ def spawn(cmd, log):
     return sp.Popen("exec " + cmd, shell=True, stdout=sp.DEVNULL, stderr=open(log, "w")).pid
 
 
+def url(arm, wl):
+    size = WORKLOADS[wl][0]
+    if wl.startswith("T"):
+        return f"https://127.0.0.1:{TLS_PORT[arm]}/bytes/{size}"
+    return f"http://127.0.0.1:{PORT[arm]}/bytes/{size}"
+
+
 def start():
     """Start the origin and every arm; returns arm -> pids."""
     spawn(f"taskset -c {ORIGIN} /src/bench/bin/linux/origin -addr 0.0.0.0:9001", "/tmp/origin.log")
     pids = {"null": []}
+    if TLS:
+        r = sh("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 "
+               "-subj /CN=app.test -addext subjectAltName=DNS:app.test -keyout /tmp/key.pem -out /tmp/cert.pem")
+        assert r.returncode == 0, r.stderr
     for arm in ARMS:
         if arm == "nginx":
             conf = sh(f"sh /src/bench/nginx/render.sh {WORKERS}")
             assert conf.returncode == 0, conf.stderr
-            open("/etc/nginx/nginx.conf", "w").write(conf.stdout)
+            text = conf.stdout
+            if TLS:
+                plain = "listen 8080 reuseport backlog=65535;"
+                assert plain in text
+                text = text.replace(plain, f"""{plain}
+        listen {TLS_PORT[arm]} ssl reuseport backlog=65535;
+        ssl_certificate /tmp/cert.pem;
+        ssl_certificate_key /tmp/key.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_session_cache shared:SSL:50m;
+        ssl_session_timeout 1h;
+        ssl_session_tickets on;""")
+            open("/etc/nginx/nginx.conf", "w").write(text)
             # nginx daemonizes and keeps its stdio: it must not inherit a pipe.
             spawn(f"taskset -c {PROXY} nginx", "/tmp/nginx.log")
             continue
         toml = open("/src/examples/railgun.toml").read()
         toml = toml.replace("0.0.0.0:8080", f"0.0.0.0:{PORT[arm]}")
         toml = toml.replace("127.0.0.1:9090", f"127.0.0.1:{PORT[arm] + 1000}")
+        if TLS:
+            toml += (f'\n[tls]\nlisten = "0.0.0.0:{TLS_PORT[arm]}"\n'
+                     'cert = "/tmp/cert.pem"\nkey = "/tmp/key.pem"\n')
         open(f"/tmp/{arm}.toml", "w").write(toml)
         binary = "/target/release/railgun" if arm == "railgun" else "/target/base/release/railgun"
         pids[arm] = [spawn(f"taskset -c {PROXY} {binary} --config /tmp/{arm}.toml "
@@ -70,6 +100,16 @@ def check():
                                          headers={"Host": "app.test"})
             with urllib.request.urlopen(req) as r:
                 assert r.status == 200 and len(r.read()) == size, (arm, size)
+    if TLS:
+        # Different crypto would be a different benchmark.
+        seen = {}
+        for arm in ARMS:
+            out = sh(f"openssl s_client -connect 127.0.0.1:{TLS_PORT[arm]} -servername app.test -brief "
+                     "</dev/null 2>&1").stdout
+            seen[arm] = sorted(x.strip() for x in out.splitlines()
+                               if re.match(r"Protocol version|Ciphersuite|Signature type|.*group", x))
+        assert len({tuple(v) for v in seen.values()}) == 1 and all(seen.values()), seen
+        print("tls:", "; ".join(next(iter(seen.values()))))
 
 
 def busy():
@@ -83,9 +123,9 @@ def busy():
 
 
 def wrk(arm, wl, secs):
-    size, conns, flags = WORKLOADS[wl]
+    _, conns, flags = WORKLOADS[wl]
     out = sh(f"taskset -c {LOAD} wrk -t{len(LOAD.split(','))} -c{conns} -d{secs}s "
-             f"-H 'Host: app.test' {flags} http://127.0.0.1:{PORT[arm]}/bytes/{size}").stdout
+             f"-H 'Host: app.test' {flags} {url(arm, wl)}").stdout
     errs = sum(int(x) for x in re.findall(r"(?:connect|read|write|timeout) (\d+)", out))
     if m := re.search(r"Non-2xx.*: (\d+)", out):
         errs += int(m[1])
@@ -94,11 +134,11 @@ def wrk(arm, wl, secs):
 
 
 def oha(arm, wl, rate):
-    size, conns, flags = WORKLOADS[wl]
+    _, conns, flags = WORKLOADS[wl]
     flags = "--disable-keepalive" if flags else ""
     j = json.loads(sh(f"taskset -c {LOAD} oha --no-tui --output-format json -z {DUR}s -c {conns} "
-                      f"-q {rate} --latency-correction {flags} -H 'Host: app.test' "
-                      f"http://127.0.0.1:{PORT[arm]}/bytes/{size}").stdout)
+                      f"-q {rate} --latency-correction --insecure {flags} -H 'Host: app.test' "
+                      f"{url(arm, wl)}").stdout)
     codes, p = j["statusCodeDistribution"], j["latencyPercentiles"]
     ok = codes.get("200", 0)
     # Requests cut off by the end of the run are reported as errors by oha.
@@ -124,7 +164,7 @@ def profile(pids):
     plist = ",".join(map(str, pids[arm]))
     load = sp.Popen([sys.executable, "-c", "import subprocess,sys;subprocess.run(sys.argv[1],shell=True)",
                      f"taskset -c {LOAD} wrk -c{WORKLOADS[wl][1]} -t1 -d7s -H 'Host: app.test' "
-                     f"{WORKLOADS[wl][2]} http://127.0.0.1:{PORT[arm]}/bytes/{WORKLOADS[wl][0]}"],
+                     f"{WORKLOADS[wl][2]} {url(arm, wl)}"],
                     stdout=sp.PIPE, text=True)
     time.sleep(0.5)
     print(sh(f"perf stat -e 'syscalls:sys_enter_*' -p {plist} -- sleep 2 2>&1 | "
@@ -146,17 +186,19 @@ def main():
         return profile(pids)
     cells = [(w, r) for w in SELECTED for r in (RATES or [None])]
     for arm in ARMS:
-        wrk(arm, "W1", 1)  # warm up, not recorded
+        wrk(arm, SELECTED[0], 1)  # warm up, not recorded
     runs = {}
     for i in range(REPS):
         for wl, rate in cells:
             order = ARMS if i % 2 == 0 else ARMS[::-1]
-            for arm in [*order, *(["null"] if i == 0 else [])]:
+            for arm in [*order, *(["null"] if i == 0 and wl.startswith("W") else [])]:
                 runs.setdefault((wl, rate, arm), []).append(measure(arm, wl, rate))
     print(f"proxy cpus {PROXY}, origin {ORIGIN}, load {LOAD}; {REPS} x {DUR}s, medians [min-max]")
     for wl, rate in cells:
         for arm in [*ARMS, "null"]:
-            v = runs[wl, rate, arm]
+            v = runs.get((wl, rate, arm))
+            if not v:
+                continue
             med = lambda k: st.median(r[k] for r in v)
             rng = lambda k: f"[{min(r[k] for r in v):.0f}-{max(r[k] for r in v):.0f}]"
             line = (f"{wl} {rate or 'max':>6} {arm:8} rps {med('rps'):7.0f} {rng('rps'):16} "

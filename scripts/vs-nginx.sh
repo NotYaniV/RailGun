@@ -5,6 +5,7 @@
 #
 #   scripts/vs-nginx.sh                          # peak: W1 keepalive, W3 churn, W4 1 MiB
 #   WORKLOADS=W1 RATES=50000 scripts/vs-nginx.sh # latency at a fixed rate
+#   WORKLOADS=T1,T3,T4 scripts/vs-nginx.sh       # the same over TLS 1.3 (T3: a handshake each)
 #   BASE=main scripts/vs-nginx.sh                # adds a `base` arm built from a git ref
 #   PROFILE=railgun:W3 scripts/vs-nginx.sh       # syscall counts and a perf profile
 #
