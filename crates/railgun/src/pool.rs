@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use compio::net::TcpStream;
 
 use crate::config::{Snapshot, UpstreamId};
+use crate::timer::timeout;
 
 const BACKOFF_MIN: Duration = Duration::from_millis(50);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
@@ -106,7 +107,7 @@ impl Pool {
     /// A new connection to `addr`, bypassing the idle list (used to retry a
     /// request whose pooled connection turned out to be stale).
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<Upstream> {
-        match compio::time::timeout(self.connect_timeout, TcpStream::connect(addr)).await {
+        match timeout(self.connect_timeout, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
                 self.mark_up(addr);

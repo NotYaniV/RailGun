@@ -16,6 +16,8 @@ use compio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use compio::net::TcpStream;
 use railgun_http::{BodyFraming, ChunkScanner};
 
+use crate::timer::timeout;
+
 /// Which connection a relay failure belongs to, so a client's fault is not
 /// blamed on the upstream (and vice versa).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +57,7 @@ pub async fn read_more(s: &mut TcpStream, buf: &mut Vec<u8>, t: Duration) -> io:
     debug_assert!(buf.len() < buf.capacity());
     let cap = buf.capacity();
     let b = std::mem::take(buf);
-    match compio::time::timeout(t, s.append(b)).await {
+    match timeout(t, s.append(b)).await {
         Ok(BufResult(res, b)) => {
             *buf = b;
             res
@@ -80,7 +82,7 @@ pub async fn write_all(s: &mut TcpStream, buf: &mut Vec<u8>, t: Duration) -> io:
 pub async fn write_keep(s: &mut TcpStream, buf: &mut Vec<u8>, t: Duration) -> io::Result<()> {
     let cap = buf.capacity();
     let b = std::mem::take(buf);
-    match compio::time::timeout(t, s.write_all(b)).await {
+    match timeout(t, s.write_all(b)).await {
         Ok(BufResult(res, b)) => {
             *buf = b;
             res
@@ -90,6 +92,63 @@ pub async fn write_keep(s: &mut TcpStream, buf: &mut Vec<u8>, t: Duration) -> io
             Err(timed_out())
         }
     }
+}
+
+/// Write all of `buf` as the last bytes on `s`, then end the stream; leaves
+/// `buf` empty.
+///
+/// The bytes are sent as "more to come", so the FIN that follows at once goes
+/// out in the same segment as the end of the data, not in a packet of its own.
+/// It is an explicit shutdown, not just a close: closing with unread input
+/// resets the connection and would discard what is still held back.
+pub async fn write_last(s: &mut TcpStream, buf: &mut Vec<u8>, t: Duration) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let cap = buf.capacity();
+        let b = std::mem::take(buf);
+        match timeout(t, send_more(s, b)).await {
+            Ok((res, b)) => {
+                *buf = b;
+                buf.clear();
+                res?;
+            }
+            Err(_) => {
+                *buf = Vec::with_capacity(cap);
+                return Err(timed_out());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    write_all(s, buf, t).await?;
+    // Fails only if the peer is already gone; the write itself succeeded.
+    let _ = rustix::net::shutdown(&*s, rustix::net::Shutdown::Write);
+    Ok(())
+}
+
+/// `write_all` with `MSG_MORE`.
+#[cfg(target_os = "linux")]
+async fn send_more(s: &TcpStream, mut b: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+    use compio::buf::IoBuf;
+    use compio::driver::ToSharedFd;
+    use compio::driver::op::{Send, SendFlags};
+
+    let mut sent = 0;
+    while sent < b.len() {
+        let op = Send::new(
+            s.to_shared_fd(),
+            b.slice(sent..),
+            SendFlags::NOSIGNAL | SendFlags::MORE,
+        );
+        let BufResult(res, op) = compio::runtime::submit(op).await;
+        b = op.into_inner().into_inner();
+        match res {
+            Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), b),
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return (Err(e), b),
+        }
+    }
+    (Ok(()), b)
 }
 
 /// Write `buf[..k]` to `s` and remove it from `buf`.
@@ -104,7 +163,7 @@ async fn write_prefix(
     }
     let cap = buf.capacity();
     let b = std::mem::take(buf);
-    match compio::time::timeout(t, s.write_all(compio::buf::IoBuf::slice(b, ..k))).await {
+    match timeout(t, s.write_all(compio::buf::IoBuf::slice(b, ..k))).await {
         Ok(BufResult(res, slice)) => {
             let mut b = slice.into_inner();
             b.drain(..k);
@@ -119,20 +178,29 @@ async fn write_prefix(
 }
 
 /// Write `buf[..k]` (removing it from `buf`), preceded by `head` if any:
-/// one write for a head and the body bytes read along with it.
+/// one write for a head and the body bytes read along with it. `last`: nothing
+/// more will be written to `s` (see [`write_last`]).
 async fn send(
     s: &mut TcpStream,
     buf: &mut Vec<u8>,
     k: usize,
     head: &mut Vec<u8>,
+    last: bool,
     t: Duration,
 ) -> io::Result<()> {
     if head.is_empty() {
+        if last && k == buf.len() {
+            return write_last(s, buf, t).await;
+        }
         return write_prefix(s, buf, k, t).await;
     }
     head.extend_from_slice(&buf[..k]);
     buf.drain(..k);
-    write_all(s, head, t).await
+    if last {
+        write_last(s, head, t).await
+    } else {
+        write_all(s, head, t).await
+    }
 }
 
 /// How a chunked body is passed on.
@@ -150,6 +218,8 @@ pub enum Chunks {
 /// `head` (a message head not yet written, or empty) goes out with the first
 /// body bytes in one write; if no body bytes are buffered yet it is written
 /// first on its own, so the head is never held back waiting on the body.
+///
+/// `close`: `dst` takes nothing after this body, so end its stream with it.
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_body(
     src: &mut TcpStream,
@@ -160,9 +230,14 @@ pub async fn relay_body(
     chunks: Chunks,
     head: &mut Vec<u8>,
     buf: &mut Vec<u8>,
+    close: bool,
 ) -> Result<u64, RelayError> {
     let no_body = matches!(framing, BodyFraming::None | BodyFraming::Length(0));
-    if !head.is_empty() && (buf.is_empty() || no_body) {
+    if !head.is_empty() && no_body && close {
+        write_last(dst, head, dst_timeout)
+            .await
+            .map_err(RelayError::dst)?;
+    } else if !head.is_empty() && (buf.is_empty() || no_body) {
         write_all(dst, head, dst_timeout)
             .await
             .map_err(RelayError::dst)?;
@@ -184,7 +259,8 @@ pub async fn relay_body(
                     return Err(RelayError::src(io::ErrorKind::UnexpectedEof.into()));
                 }
                 let k = (buf.len() as u64).min(remaining) as usize;
-                send(dst, buf, k, head, dst_timeout)
+                let last = close && k as u64 == remaining;
+                send(dst, buf, k, head, last, dst_timeout)
                     .await
                     .map_err(RelayError::dst)?;
                 remaining -= k as u64;
@@ -207,7 +283,7 @@ pub async fn relay_body(
                 let done = match chunks {
                     Chunks::Keep => {
                         let (used, done) = scanner.scan(buf).map_err(bad)?;
-                        send(dst, buf, used, head, dst_timeout)
+                        send(dst, buf, used, head, close && done, dst_timeout)
                             .await
                             .map_err(RelayError::dst)?;
                         sent += used as u64;
@@ -219,7 +295,7 @@ pub async fn relay_body(
                         sent += decoded.len() as u64;
                         if !decoded.is_empty() || (done && !head.is_empty()) {
                             let k = decoded.len();
-                            send(dst, &mut decoded, k, head, dst_timeout)
+                            send(dst, &mut decoded, k, head, close && done, dst_timeout)
                                 .await
                                 .map_err(RelayError::dst)?;
                         }
@@ -239,7 +315,7 @@ pub async fn relay_body(
                 }
                 sent += buf.len() as u64;
                 let k = buf.len();
-                send(dst, buf, k, head, dst_timeout)
+                send(dst, buf, k, head, false, dst_timeout)
                     .await
                     .map_err(RelayError::dst)?;
             }
