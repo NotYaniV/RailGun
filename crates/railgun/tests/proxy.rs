@@ -504,3 +504,26 @@ fn http10_client_gets_dechunked_body_and_no_1xx() {
     assert!(!text.to_ascii_lowercase().contains("chunked"), "{text}");
     assert!(text.ends_with("\r\n\r\nhello world"), "{text}");
 }
+
+/// Shutdown right after a burst of connections: whether each was already
+/// accepted, completed by the ring but not picked up yet, or still queued on
+/// the listener, its request is answered rather than reset.
+#[test]
+fn burst_before_shutdown_is_served() {
+    let o = echo_path();
+    for _ in 0..20 {
+        let p = start_proxy(&config_to(o.addr), 1);
+        let mut clients: Vec<Client> = (0..50)
+            .map(|_| {
+                let mut c = Client::connect(p.addr);
+                c.send(b"GET /x HTTP/1.1\r\nHost: app.test\r\n\r\n");
+                c
+            })
+            .collect();
+        let stop = std::thread::spawn(move || drop(p));
+        for (i, c) in clients.iter_mut().enumerate() {
+            assert_eq!(c.read(b"GET").map(|r| r.status), Some(200), "client {i}");
+        }
+        stop.join().unwrap();
+    }
+}

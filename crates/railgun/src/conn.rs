@@ -107,9 +107,16 @@ pub struct CoreCtx {
 }
 
 /// Counts a connection task as active for as long as it lives.
-struct ActiveGuard<'a>(&'a CoreCtx);
+struct ActiveGuard(Rc<CoreCtx>);
 
-impl Drop for ActiveGuard<'_> {
+impl ActiveGuard {
+    fn new(ctx: Rc<CoreCtx>) -> Self {
+        ctx.active.set(ctx.active.get() + 1);
+        Self(ctx)
+    }
+}
+
+impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.active.set(self.0.active.get() - 1);
     }
@@ -264,13 +271,19 @@ async fn send_error(
 }
 
 /// Serve one downstream connection until it closes or must be closed.
-pub async fn serve(mut down: TcpStream, ctx: Rc<CoreCtx>) {
+///
+/// The connection counts as active from this call, not from the first poll:
+/// a drain must also wait for tasks spawned but not yet run.
+pub fn serve(down: TcpStream, ctx: Rc<CoreCtx>) -> impl Future<Output = ()> {
+    let active = ActiveGuard::new(ctx);
+    async move { run(down, &active.0).await }
+}
+
+async fn run(mut down: TcpStream, ctx: &CoreCtx) {
     let read_cap = ctx.snapshot.borrow().limits.read_buffer;
     let mut rbuf: Vec<u8> = Vec::with_capacity(read_cap);
     let mut out: Vec<u8> = Vec::with_capacity(4096);
     let m = &*ctx.metrics;
-    ctx.active.set(ctx.active.get() + 1);
-    let _active = ActiveGuard(&ctx);
     let mut first = true;
     loop {
         let snap = ctx.snapshot();
