@@ -20,11 +20,16 @@ use railgun_http::{
 use crate::config::{SharedConfig, Snapshot};
 use crate::metrics::{CoreMetrics, bump};
 use crate::pool::{Pool, Upstream};
-use crate::relay::{Chunks, Side, read_more, relay_body, tunnel, write_all, write_keep};
+use crate::relay::{
+    Chunks, Side, read_more, relay_body, tunnel, write_all, write_keep, write_last,
+};
 
 /// How long to wait for an origin's `100 Continue` before sending the body
 /// anyway (RFC 9110 10.1.1: a client may not wait indefinitely either).
 const EXPECT_WAIT: Duration = Duration::from_secs(1);
+
+/// Initial capacity of a connection's write buffer (heads and small bodies).
+const OUT_BUF: usize = 4096;
 
 /// Core-local "drain started" broadcast to idle keepalive connections.
 /// Everything happens on the owning core's thread: no lock, no atomic, and no
@@ -102,6 +107,8 @@ pub struct CoreCtx {
     pub snapshot: RefCell<Rc<Arc<Snapshot>>>,
     pub metrics: Arc<CoreMetrics>,
     bufs: RefCell<Vec<Vec<u8>>>,
+    /// Read and write buffers of closed client connections.
+    conn_bufs: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
     drain: Drain,
     active: Cell<usize>,
 }
@@ -136,6 +143,7 @@ impl CoreCtx {
             snapshot: RefCell::new(Rc::new(snap)),
             metrics,
             bufs: RefCell::default(),
+            conn_bufs: RefCell::default(),
             drain: Drain::default(),
             active: Cell::new(0),
         })
@@ -256,6 +264,7 @@ async fn fill_to(
     Ok(())
 }
 
+/// Answer with an error; the connection is closed after it.
 async fn send_error(
     down: &mut TcpStream,
     out: &mut Vec<u8>,
@@ -267,7 +276,7 @@ async fn send_error(
     append_error_response(out, status);
     m.response(status);
     bump(&m.bytes_out, out.len() as u64);
-    let _ = write_all(down, out, t).await;
+    let _ = write_last(down, out, t).await;
 }
 
 /// Serve one downstream connection until it closes or must be closed.
@@ -276,13 +285,29 @@ async fn send_error(
 /// a drain must also wait for tasks spawned but not yet run.
 pub fn serve(down: TcpStream, ctx: Rc<CoreCtx>) -> impl Future<Output = ()> {
     let active = ActiveGuard::new(ctx);
-    async move { run(down, &active.0).await }
+    async move {
+        let ctx = &*active.0;
+        let read_cap = ctx.snapshot.borrow().limits.read_buffer;
+        let recycled = ctx.conn_bufs.borrow_mut().pop();
+        let (mut rbuf, mut out) = match recycled {
+            // Exactly: the capacity bounds a request head and a buffered body.
+            Some((r, o)) if r.capacity() == read_cap => (r, o),
+            _ => (Vec::with_capacity(read_cap), Vec::with_capacity(OUT_BUF)),
+        };
+        run(down, ctx, &mut rbuf, &mut out).await;
+        // One that grew carrying a large first write is not worth keeping.
+        if out.capacity() <= 2 * OUT_BUF {
+            rbuf.clear();
+            out.clear();
+            let mut bufs = ctx.conn_bufs.borrow_mut();
+            if bufs.len() < 64 {
+                bufs.push((rbuf, out));
+            }
+        }
+    }
 }
 
-async fn run(mut down: TcpStream, ctx: &CoreCtx) {
-    let read_cap = ctx.snapshot.borrow().limits.read_buffer;
-    let mut rbuf: Vec<u8> = Vec::with_capacity(read_cap);
-    let mut out: Vec<u8> = Vec::with_capacity(4096);
+async fn run(mut down: TcpStream, ctx: &CoreCtx, rbuf: &mut Vec<u8>, out: &mut Vec<u8>) {
     let m = &*ctx.metrics;
     let mut first = true;
     loop {
@@ -298,7 +323,7 @@ async fn run(mut down: TcpStream, ctx: &CoreCtx) {
         let head = {
             let head = std::pin::pin!(read_head(
                 &mut down,
-                &mut rbuf,
+                rbuf,
                 snap.limits.read_buffer,
                 idle,
                 t.head,
@@ -316,25 +341,25 @@ async fn run(mut down: TcpStream, ctx: &CoreCtx) {
         let (hlen, req) = match head {
             Head::Ok(n, h) => (n, h),
             Head::Closed | Head::Io(_) => return,
-            Head::Err(e) => return send_error(&mut down, &mut out, e.status(), t.write, m).await,
+            Head::Err(e) => return send_error(&mut down, out, e.status(), t.write, m).await,
         };
 
         let start = m.request().then(Instant::now);
         bump(&m.bytes_in, hlen as u64);
 
-        if req.method.get(&rbuf) == b"CONNECT" {
-            return send_error(&mut down, &mut out, 405, t.write, m).await;
+        if req.method.get(rbuf) == b"CONNECT" {
+            return send_error(&mut down, out, 405, t.write, m).await;
         }
         if req.host.is_empty() {
-            return send_error(&mut down, &mut out, 400, t.write, m).await;
+            return send_error(&mut down, out, 400, t.write, m).await;
         }
-        let Some(route) = snap.route(req.host_no_port(&rbuf)) else {
-            return send_error(&mut down, &mut out, 502, t.write, m).await;
+        let Some(route) = snap.route(req.host_no_port(rbuf)) else {
+            return send_error(&mut down, out, 502, t.write, m).await;
         };
 
         out.clear();
-        append_request_head(&mut out, &rbuf, &req);
-        let is_head = req.method.get(&rbuf) == b"HEAD";
+        append_request_head(out, rbuf, &req);
+        let is_head = req.method.get(rbuf) == b"HEAD";
         rbuf.drain(..hlen);
 
         // A body that fits the read buffer is read in full, under one
@@ -347,10 +372,10 @@ async fn run(mut down: TcpStream, ctx: &CoreCtx) {
             && (rbuf.len() as u64) < n
             && n <= rbuf.capacity() as u64
         {
-            match fill_to(&mut down, &mut rbuf, n as usize, t.head).await {
+            match fill_to(&mut down, rbuf, n as usize, t.head).await {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    return send_error(&mut down, &mut out, 408, t.write, m).await;
+                    return send_error(&mut down, out, 408, t.write, m).await;
                 }
                 Err(_) => return,
             }
@@ -360,7 +385,7 @@ async fn run(mut down: TcpStream, ctx: &CoreCtx) {
             Ok(u) => u,
             Err(_) => {
                 bump(&m.upstream_errors, 1);
-                return send_error(&mut down, &mut out, 502, t.write, m).await;
+                return send_error(&mut down, out, 502, t.write, m).await;
             }
         };
         if !up.reused {
@@ -368,7 +393,7 @@ async fn run(mut down: TcpStream, ctx: &CoreCtx) {
         }
         let mut ubuf = ctx.take_buf(snap.limits.copy_buffer.max(snap.limits.upstream_buffer));
         let mut result = exchange(
-            &mut down, &mut up, &req, is_head, &snap, &mut rbuf, &mut ubuf, &mut out, m,
+            &mut down, &mut up, &req, is_head, &snap, rbuf, &mut ubuf, out, m,
         )
         .await;
         if let Err(Fail::Retry) = result {
@@ -382,7 +407,7 @@ async fn run(mut down: TcpStream, ctx: &CoreCtx) {
                     bump(&m.upstream_connects, 1);
                     up = fresh;
                     exchange(
-                        &mut down, &mut up, &req, is_head, &snap, &mut rbuf, &mut ubuf, &mut out, m,
+                        &mut down, &mut up, &req, is_head, &snap, rbuf, &mut ubuf, out, m,
                     )
                     .await
                 }
@@ -395,7 +420,7 @@ async fn run(mut down: TcpStream, ctx: &CoreCtx) {
         match result {
             Ok(Done::Upgraded) => {
                 let cap = snap.limits.copy_buffer;
-                return tunnel(down, up.stream, ubuf, rbuf, t.idle, cap).await;
+                return tunnel(down, up.stream, ubuf, std::mem::take(rbuf), t.idle, cap).await;
             }
             Ok(Done::Exchanged {
                 client_keep,
@@ -415,7 +440,7 @@ async fn run(mut down: TcpStream, ctx: &CoreCtx) {
                 ctx.give_buf(ubuf);
                 if let Fail::Status(s) = fail {
                     bump(&m.upstream_errors, 1);
-                    send_error(&mut down, &mut out, s, t.write, m).await;
+                    send_error(&mut down, out, s, t.write, m).await;
                 }
                 return;
             }
@@ -537,6 +562,7 @@ async fn exchange(
             Chunks::Keep,
             out,
             rbuf,
+            false,
         )
         .await
         {
@@ -642,6 +668,7 @@ async fn exchange(
         chunks,
         out,
         ubuf,
+        !client_keep,
     )
     .await
     .map_err(|_| Fail::Abort)?;

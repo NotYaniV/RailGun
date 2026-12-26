@@ -12,7 +12,7 @@ rust-version.workspace = true
 compio = { version = "0.19", default-features = false, features = ["runtime", "net", "io", "macros", "time", "io-uring", "polling"] }
 railgun-http = { path = "../railgun-http" }
 socket2 = { version = "0.6", features = ["all"] }
-rustix = { version = "1", features = ["net", "process", "thread"] }
+rustix = { version = "1", features = ["net", "process", "thread", "time"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 flume = "0.12"

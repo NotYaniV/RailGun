@@ -527,3 +527,50 @@ fn burst_before_shutdown_is_served() {
         stop.join().unwrap();
     }
 }
+
+/// The proxy closes with client bytes still unread, which resets the
+/// connection; the response must be fully delivered before that.
+#[test]
+fn closing_response_survives_unread_input() {
+    let body = vec![b'r'; 3000];
+    let o = start_origin(move |_| ok_response(&body));
+    let p = start_proxy(&config_to(o.addr), 1);
+    for _ in 0..50 {
+        let mut c = Client::connect(p.addr);
+        let mut req = b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n".to_vec();
+        req.extend_from_slice(&[b'j'; 60_000]);
+        c.send(&req);
+        let r = c.read(b"GET").expect("complete response");
+        assert_eq!((r.status, r.body.len()), (200, 3000));
+    }
+}
+
+/// Every way a response can be the last on its connection ends the stream.
+#[test]
+fn close_ends_the_stream_for_every_framing() {
+    let o = start_origin(|r| match r.target.as_slice() {
+        b"/empty" => ok_response(b""),
+        b"/chunked" => {
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n".to_vec()
+        }
+        b"/204" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+        b"/big" => ok_response(&vec![b'b'; 1 << 20]),
+        _ => ok_response(b"small"),
+    });
+    let p = start_proxy(&config_to(o.addr), 1);
+    for (path, len) in [
+        ("/small", 5),
+        ("/empty", 0),
+        ("/chunked", 13),
+        ("/204", 0),
+        ("/big", 1 << 20),
+    ] {
+        let mut c = Client::connect(p.addr);
+        c.send(
+            format!("GET {path} HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        );
+        assert_eq!(c.read(b"GET").expect(path).body.len(), len, "{path}");
+        assert!(c.is_closed(), "{path}");
+    }
+}

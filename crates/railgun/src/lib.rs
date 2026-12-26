@@ -9,4 +9,5 @@ pub mod listener;
 pub mod metrics;
 pub mod pool;
 pub mod relay;
+pub mod timer;
 pub mod worker;
