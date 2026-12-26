@@ -70,6 +70,7 @@ def start():
                 text = text.replace(plain, f"""{plain}
         listen {TLS_PORT[arm]} ssl reuseport backlog=65535;
         http2 on;
+        http2_chunk_size 16k;
         ssl_certificate /tmp/cert.pem;
         ssl_certificate_key /tmp/key.pem;
         ssl_protocols TLSv1.2 TLSv1.3;

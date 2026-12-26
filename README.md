@@ -10,8 +10,8 @@ Go predecessor, with its benchmark methodology and defect history, is
 
 ## Status
 
-Under construction: plaintext HTTP/1.1 data plane (milestone R1). TLS and
-HTTP/2 follow. No performance numbers have been published yet.
+Under construction: HTTP/1.1, plaintext and over TLS, and HTTP/2 over TLS,
+proxied to HTTP/1.1 upstreams. No performance numbers have been published yet.
 
 ## Build and test
 

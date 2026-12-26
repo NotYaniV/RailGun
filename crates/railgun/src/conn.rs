@@ -105,7 +105,6 @@ pub struct CoreCtx {
     /// request would bounce its refcount cache line between cores.
     pub snapshot: RefCell<Rc<Arc<Snapshot>>>,
     pub metrics: Arc<CoreMetrics>,
-    bufs: RefCell<Vec<Vec<u8>>>,
     /// Read and write buffers of closed client connections.
     conn_bufs: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
     pub(crate) drain: Drain,
@@ -141,7 +140,6 @@ impl CoreCtx {
             shared,
             snapshot: RefCell::new(Rc::new(snap)),
             metrics,
-            bufs: RefCell::default(),
             conn_bufs: RefCell::default(),
             drain: Drain::default(),
             active: Cell::new(0),
@@ -168,22 +166,30 @@ impl CoreCtx {
         }
         self.snapshot.borrow().clone()
     }
+}
 
-    /// An upstream-side buffer for one exchange, from this core's free list.
-    pub(crate) fn take_buf(&self, cap: usize) -> Vec<u8> {
-        match self.bufs.borrow_mut().pop() {
-            Some(b) if b.capacity() >= cap => b,
-            _ => Vec::with_capacity(cap),
-        }
+thread_local! {
+    /// Upstream-side buffers not in use on this core.
+    static BUFS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// An upstream-side buffer for one exchange, from this core's free list.
+pub(crate) fn take_buf(cap: usize) -> Vec<u8> {
+    match BUFS.with_borrow_mut(Vec::pop) {
+        Some(b) if b.capacity() >= cap => b,
+        _ => Vec::with_capacity(cap),
     }
+}
 
-    pub(crate) fn give_buf(&self, mut b: Vec<u8>) {
-        b.clear();
-        let mut bufs = self.bufs.borrow_mut();
+pub(crate) fn give_buf(mut b: Vec<u8>) {
+    b.clear();
+    // Not reachable while the thread is being torn down: just free it then.
+    let _ = BUFS.try_with(|bufs| {
+        let mut bufs = bufs.borrow_mut();
         if bufs.len() < 64 {
             bufs.push(b);
         }
-    }
+    });
 }
 
 /// Outcome of reading a message head.
@@ -409,7 +415,7 @@ async fn run(mut down: impl Io + Duplex, ctx: &CoreCtx, rbuf: &mut Vec<u8>, out:
         if !up.reused {
             bump(&m.upstream_connects, 1);
         }
-        let mut ubuf = ctx.take_buf(snap.limits.copy_buffer.max(snap.limits.upstream_buffer));
+        let mut ubuf = take_buf(snap.limits.copy_buffer.max(snap.limits.upstream_buffer));
         let mut result = exchange(
             &mut down, &mut up, &req, is_head, &snap, rbuf, &mut ubuf, out, m,
         )
@@ -449,13 +455,13 @@ async fn run(mut down: impl Io + Duplex, ctx: &CoreCtx, rbuf: &mut Vec<u8>, out:
                 if upstream_keep && ubuf.is_empty() {
                     ctx.pool.release(up);
                 }
-                ctx.give_buf(ubuf);
+                give_buf(ubuf);
                 if !client_keep || ctx.drain.on.get() {
                     return;
                 }
             }
             Err(fail) => {
-                ctx.give_buf(ubuf);
+                give_buf(ubuf);
                 if let Fail::Status(s) = fail {
                     bump(&m.upstream_errors, 1);
                     send_error(&mut down, out, s, t.write, m).await;
