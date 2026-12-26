@@ -5,6 +5,7 @@ pub mod admin;
 pub mod config;
 pub mod conn;
 pub mod cores;
+pub mod h2;
 pub mod listener;
 pub mod metrics;
 pub mod pool;

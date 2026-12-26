@@ -28,11 +28,15 @@ impl RequestHead {
 
     /// The Host header value with any port removed (IPv6 literals kept whole).
     pub fn host_no_port<'b>(&self, buf: &'b [u8]) -> &'b [u8] {
-        let h = self.host.get(buf);
-        match h.iter().rposition(|&c| c == b':') {
-            Some(i) if !h[i..].contains(&b']') => &h[..i],
-            _ => h,
-        }
+        strip_port(self.host.get(buf))
+    }
+}
+
+/// `host` without its port, if it has one (IPv6 literals kept whole).
+pub fn strip_port(host: &[u8]) -> &[u8] {
+    match host.iter().rposition(|&c| c == b':') {
+        Some(i) if !host[i..].contains(&b']') => &host[..i],
+        _ => host,
     }
 }
 

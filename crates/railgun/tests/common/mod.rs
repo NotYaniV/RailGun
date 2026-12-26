@@ -407,3 +407,68 @@ pub fn dechunk(raw: &[u8]) -> Vec<u8> {
         i += size + 2;
     }
 }
+
+// ---------------------------------------------------------------------------
+// TLS: certificates and client configuration.
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use rustls::pki_types::CertificateDer;
+use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
+
+pub struct TestCert {
+    pub der: CertificateDer<'static>,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+/// A fresh self-signed certificate for `app.test`, written as PEM files.
+pub fn make_cert() -> TestCert {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let c = rcgen::generate_simple_self_signed(vec!["app.test".into()]).unwrap();
+    let base = std::env::temp_dir().join(format!(
+        "railgun-tls-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let (cert, key) = (base.with_extension("crt"), base.with_extension("key"));
+    std::fs::write(&cert, c.cert.pem()).unwrap();
+    std::fs::write(&key, c.signing_key.serialize_pem()).unwrap();
+    TestCert {
+        der: c.cert.der().clone(),
+        cert,
+        key,
+    }
+}
+
+pub fn cert() -> &'static TestCert {
+    static CERT: OnceLock<TestCert> = OnceLock::new();
+    CERT.get_or_init(make_cert)
+}
+
+pub fn tls_config(origin: SocketAddr, c: &TestCert) -> String {
+    format!(
+        "{}\n[tls]\nlisten = \"127.0.0.1:0\"\ncert = {:?}\nkey = {:?}\n",
+        config_to(origin),
+        c.cert,
+        c.key
+    )
+}
+
+pub fn client_config(
+    c: &TestCert,
+    versions: &[&'static SupportedProtocolVersion],
+    alpn: &[u8],
+) -> Arc<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.add(c.der.clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Arc::new(config)
+}

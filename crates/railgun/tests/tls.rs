@@ -5,74 +5,16 @@ mod common;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::*;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{
-    ClientConfig, ClientConnection, HandshakeKind, ProtocolVersion, RootCertStore, StreamOwned,
-    SupportedProtocolVersion,
-};
-
-struct TestCert {
-    der: CertificateDer<'static>,
-    cert: PathBuf,
-    key: PathBuf,
-}
-
-/// A fresh self-signed certificate for `app.test`, written as PEM files.
-fn make_cert() -> TestCert {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let c = rcgen::generate_simple_self_signed(vec!["app.test".into()]).unwrap();
-    let base = std::env::temp_dir().join(format!(
-        "railgun-tls-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let (cert, key) = (base.with_extension("crt"), base.with_extension("key"));
-    std::fs::write(&cert, c.cert.pem()).unwrap();
-    std::fs::write(&key, c.signing_key.serialize_pem()).unwrap();
-    TestCert {
-        der: c.cert.der().clone(),
-        cert,
-        key,
-    }
-}
-
-fn cert() -> &'static TestCert {
-    static CERT: OnceLock<TestCert> = OnceLock::new();
-    CERT.get_or_init(make_cert)
-}
-
-fn tls_config(origin: SocketAddr, c: &TestCert) -> String {
-    format!(
-        "{}\n[tls]\nlisten = \"127.0.0.1:0\"\ncert = {:?}\nkey = {:?}\n",
-        config_to(origin),
-        c.cert,
-        c.key
-    )
-}
-
-fn client_config(
-    c: &TestCert,
-    versions: &[&'static SupportedProtocolVersion],
-) -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(c.der.clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(config)
-}
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, HandshakeKind, ProtocolVersion, StreamOwned};
 
 fn tls13() -> Arc<ClientConfig> {
-    client_config(cert(), &[&rustls::version::TLS13])
+    client_config(cert(), &[&rustls::version::TLS13], b"http/1.1")
 }
 
 type Tls = StreamOwned<ClientConnection, TcpStream>;
@@ -141,7 +83,7 @@ fn both_versions_keepalive_and_body_sizes() {
         (&rustls::version::TLS13, ProtocolVersion::TLSv1_3),
         (&rustls::version::TLS12, ProtocolVersion::TLSv1_2),
     ] {
-        let mut c = connect(p.tls_addr, &client_config(cert(), &[v]));
+        let mut c = connect(p.tls_addr, &client_config(cert(), &[v], b"http/1.1"));
         for n in [0usize, 1, 1000, 16_384, 70_000, 1 << 20, 5] {
             send(&mut c, &format!("/{n}"), "");
             let (head, body) = read_response(&mut c);
@@ -215,7 +157,7 @@ fn sessions_resume_across_workers() {
     let o = sized_origin();
     let p = start_proxy(&tls_config(o.addr, cert()), 4);
     for v in [&rustls::version::TLS13, &rustls::version::TLS12] {
-        let config = client_config(cert(), &[v]);
+        let config = client_config(cert(), &[v], b"http/1.1");
         for i in 0..24 {
             let mut c = connect(p.tls_addr, &config);
             send(&mut c, "/5", "Connection: close\r\n");

@@ -166,9 +166,14 @@ fn reason_phrase(status: u16) -> &'static [u8] {
     }
 }
 
-/// Hop-by-hop, or named in any `Connection` header of the same message.
-fn skip(name: &[u8], buf: &[u8], headers: &[Header]) -> bool {
+/// Whether `name` describes a single hop by definition (RFC 9110 7.6.1).
+pub fn is_hop_by_hop(name: &[u8]) -> bool {
     HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+/// Hop-by-hop, or named in any `Connection` header of the same message.
+pub(crate) fn skip(name: &[u8], buf: &[u8], headers: &[Header]) -> bool {
+    is_hop_by_hop(name)
         || headers.iter().any(|h| {
             h.name.get(buf).eq_ignore_ascii_case(b"connection") && has_token(h.value.get(buf), name)
         })

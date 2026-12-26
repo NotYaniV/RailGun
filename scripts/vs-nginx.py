@@ -8,7 +8,7 @@ import os
 import re
 import statistics as st
 import subprocess as sp
-import sys
+import threading
 import time
 import urllib.request
 
@@ -28,6 +28,9 @@ WORKLOADS = {
 }
 # The same over TLS 1.3. T3 is one full handshake per request.
 WORKLOADS |= {w.replace("W", "T"): v for w, v in WORKLOADS.items()}
+# HTTP/2: fewer connections, each with this many requests open.
+STREAMS = 16
+WORKLOADS |= {"T1h2": (1024, 16, ""), "T4h2": (1048576, 4, "")}
 TLS_PORT = {"nginx": 8443, "railgun": 8444, "base": 8445}
 SELECTED = ENV("WORKLOADS", "W1,W3,W4").split(",")
 TLS = any(w.startswith("T") for w in [*SELECTED, PROFILE.split(":")[-1]])
@@ -66,6 +69,7 @@ def start():
                 assert plain in text
                 text = text.replace(plain, f"""{plain}
         listen {TLS_PORT[arm]} ssl reuseport backlog=65535;
+        http2 on;
         ssl_certificate /tmp/cert.pem;
         ssl_certificate_key /tmp/key.pem;
         ssl_protocols TLSv1.2 TLSv1.3;
@@ -133,12 +137,31 @@ def wrk(arm, wl, secs):
             "rps": float(re.search(r"Requests/sec:\s+([\d.]+)", out)[1])}
 
 
+def h2load(arm, wl, secs):
+    _, conns, _ = WORKLOADS[wl]
+    out = sh(f"taskset -c {LOAD} h2load -t{len(LOAD.split(','))} -c{conns} -m{STREAMS} -D{secs} "
+             f"-H ':authority: app.test' {url(arm, wl)}").stdout
+    assert "Application protocol: h2" in out, out
+    # Streams still open when time is up are not counted as failed.
+    ok, failed = re.search(r"(\d+) succeeded, (\d+) failed", out).groups()
+    return {"n": int(ok), "err": int(failed),
+            "rps": float(re.search(r"finished in .*?, ([\d.]+) req/s", out)[1])}
+
+
+def peak(arm, wl, secs):
+    return (h2load if wl.endswith("h2") else wrk)(arm, wl, secs)
+
+
 def oha(arm, wl, rate):
     _, conns, flags = WORKLOADS[wl]
     flags = "--disable-keepalive" if flags else ""
+    target = f"-H 'Host: app.test' {url(arm, wl)}"
+    if wl.endswith("h2"):
+        port = TLS_PORT[arm]
+        target = (f"--http2 -p {STREAMS} --connect-to app.test:{port}:127.0.0.1:{port} "
+                  + url(arm, wl).replace("127.0.0.1", "app.test"))
     j = json.loads(sh(f"taskset -c {LOAD} oha --no-tui --output-format json -z {DUR}s -c {conns} "
-                      f"-q {rate} --latency-correction --insecure {flags} -H 'Host: app.test' "
-                      f"{url(arm, wl)}").stdout)
+                      f"-q {rate} --latency-correction --insecure {flags} {target}").stdout)
     codes, p = j["statusCodeDistribution"], j["latencyPercentiles"]
     ok = codes.get("200", 0)
     # Requests cut off by the end of the run are reported as errors by oha.
@@ -149,7 +172,7 @@ def oha(arm, wl, rate):
 
 def measure(arm, wl, rate):
     before = busy()
-    r = oha(arm, wl, rate) if rate else wrk(arm, wl, DUR)
+    r = oha(arm, wl, rate) if rate else peak(arm, wl, DUR)
     after = busy()
     delta = {c: after[c] - before[c] for c in after}
     r["cpu"] = sum(delta[int(c)] for c in PROXY.split(",")) * 1e4 / max(r["n"], 1)
@@ -162,15 +185,13 @@ def profile(pids):
     arm, wl = PROFILE.split(":")
     sh("mount -t tracefs t /sys/kernel/tracing")
     plist = ",".join(map(str, pids[arm]))
-    load = sp.Popen([sys.executable, "-c", "import subprocess,sys;subprocess.run(sys.argv[1],shell=True)",
-                     f"taskset -c {LOAD} wrk -c{WORKLOADS[wl][1]} -t1 -d7s -H 'Host: app.test' "
-                     f"{WORKLOADS[wl][2]} {url(arm, wl)}"],
-                    stdout=sp.PIPE, text=True)
+    load = threading.Thread(target=lambda: print(peak(arm, wl, 7)))
+    load.start()
     time.sleep(0.5)
     print(sh(f"perf stat -e 'syscalls:sys_enter_*' -p {plist} -- sleep 2 2>&1 | "
              "awk '$1 != 0 && /sys_enter/'").stdout)
     rec = sh(f"perf record -F 2999 -g -C {PROXY} -o /tmp/perf.data -- sleep 3")
-    print(load.communicate()[0])
+    load.join()
     assert os.path.exists("/tmp/perf.data"), rec.stderr
     for title, flags in (("by module", "--no-children --sort dso"), ("self", "--no-children --sort sym"),
                          ("inclusive", "--children --sort sym")):
@@ -186,7 +207,7 @@ def main():
         return profile(pids)
     cells = [(w, r) for w in SELECTED for r in (RATES or [None])]
     for arm in ARMS:
-        wrk(arm, SELECTED[0], 1)  # warm up, not recorded
+        peak(arm, SELECTED[0], 1)  # warm up, not recorded
     runs = {}
     for i in range(REPS):
         for wl, rate in cells:

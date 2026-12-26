@@ -42,6 +42,23 @@ impl ResponseHead {
         }
     }
 
+    /// The declared body length, which a HEAD response or a 304 may carry too.
+    pub fn content_length(&self) -> Option<u64> {
+        self.content_length
+    }
+
+    /// The headers to pass on, as (name, value): no hop-by-hop ones, nothing a
+    /// `Connection` header names, and no framing (Content-Length included,
+    /// see [`content_length`](Self::content_length)).
+    pub fn end_to_end<'b>(&self, buf: &'b [u8]) -> impl Iterator<Item = (&'b [u8], &'b [u8])> {
+        self.headers().iter().filter_map(move |h| {
+            let name = h.name.get(buf);
+            let drop = name.eq_ignore_ascii_case(b"content-length")
+                || crate::serialize::skip(name, buf, self.headers());
+            (!drop).then(|| (name, h.value.get(buf)))
+        })
+    }
+
     pub fn informational(&self) -> bool {
         (100..200).contains(&self.status)
     }
