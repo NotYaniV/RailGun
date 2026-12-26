@@ -10,4 +10,5 @@ pub mod metrics;
 pub mod pool;
 pub mod relay;
 pub mod timer;
+pub mod tls;
 pub mod worker;

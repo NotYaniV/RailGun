@@ -129,6 +129,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
         .map(|i| plan.pin.then(|| cpus[i % cpus.len()]))
         .collect();
     let (listen, admin_addr) = (snap.listen, snap.admin);
+    let tls_listen = snap.tls.as_ref().map(|t| t.listen);
     let shared = Arc::new(SharedConfig::new(snap));
     let sample_every = if args.instrument { args.sample_rate } else { 0 };
 
@@ -136,9 +137,12 @@ fn run(args: Args) -> Result<ExitCode, String> {
     let mut metrics = Vec::with_capacity(workers);
     for &cpu in &pinned {
         let l = bind_reuseport(listen, BACKLOG).map_err(|e| format!("listen {listen}: {e}"))?;
+        let tls = tls_listen
+            .map(|a| bind_reuseport(a, BACKLOG).map_err(|e| format!("tls listen {a}: {e}")))
+            .transpose()?;
         let m = Arc::new(CoreMetrics::new(sample_every));
         metrics.push(m.clone());
-        handles.push(spawn_worker(cpu, l, shared.clone(), m).map_err(|e| e.to_string())?);
+        handles.push(spawn_worker(cpu, l, tls, shared.clone(), m).map_err(|e| e.to_string())?);
     }
 
     let (reload_tx, reload_rx) = flume::unbounded::<()>();
@@ -161,9 +165,10 @@ fn run(args: Args) -> Result<ExitCode, String> {
     });
 
     eprintln!(
-        "railgun {} listening on {listen} admin {admin_bound} workers={workers} cpus={pinned:?} \
+        "railgun {} listening on {listen}{} admin {admin_bound} workers={workers} cpus={pinned:?} \
          driver={driver} instrument={} sample_rate={} nofile={nofile}",
         env!("CARGO_PKG_VERSION"),
+        tls_listen.map_or(String::new(), |a| format!(" tls {a}")),
         if args.instrument { "on" } else { "off" },
         args.sample_rate,
     );
@@ -178,6 +183,12 @@ fn run(args: Args) -> Result<ExitCode, String> {
         }
         let next = shared.current().generation + 1;
         match load(&args.config, next) {
+            // The TLS listener stays open, so it needs its certificate.
+            Ok(s) if s.tls.as_ref().map(|t| t.listen) != tls_listen => {
+                eprintln!(
+                    "railgun: reload failed, keeping current config: tls.listen changes need a restart"
+                );
+            }
             Ok(s) => {
                 if s.listen != listen || s.admin != admin_addr {
                     eprintln!("railgun: reload: listen/admin changes need a restart; ignored");

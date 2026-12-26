@@ -47,8 +47,62 @@ impl RelayError {
     }
 }
 
-fn timed_out() -> io::Error {
+pub(crate) fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "i/o timed out")
+}
+
+/// One side of an exchange, plain or TLS.
+#[allow(async_fn_in_trait)] // single-threaded: no caller needs `Send` futures
+pub trait Io {
+    /// Read more bytes into the spare capacity of `buf` (the caller makes sure
+    /// there is some). `Ok(0)` is EOF.
+    async fn read_more(&mut self, buf: &mut Vec<u8>, t: Duration) -> io::Result<usize>;
+
+    /// Write `buf[..k]` and remove it from `buf`.
+    async fn write_prefix(&mut self, buf: &mut Vec<u8>, k: usize, t: Duration) -> io::Result<()>;
+
+    /// Write all of `buf` as the last bytes, then end the stream; leaves `buf`
+    /// empty.
+    async fn write_last(&mut self, buf: &mut Vec<u8>, t: Duration) -> io::Result<()>;
+
+    /// Write all of `buf`, leaving it empty (capacity kept).
+    async fn write_buf(&mut self, buf: &mut Vec<u8>, t: Duration) -> io::Result<()> {
+        self.write_prefix(buf, buf.len(), t).await
+    }
+}
+
+impl Io for TcpStream {
+    async fn read_more(&mut self, buf: &mut Vec<u8>, t: Duration) -> io::Result<usize> {
+        read_more(self, buf, t).await
+    }
+    async fn write_prefix(&mut self, buf: &mut Vec<u8>, k: usize, t: Duration) -> io::Result<()> {
+        write_prefix(self, buf, k, t).await
+    }
+    async fn write_last(&mut self, buf: &mut Vec<u8>, t: Duration) -> io::Result<()> {
+        write_last(self, buf, t).await
+    }
+}
+
+/// A connection read and written at the same time (one end of a tunnel).
+#[allow(async_fn_in_trait)]
+pub trait Duplex {
+    /// Read into the empty `buf`; it comes back empty at EOF.
+    async fn recv(&self, buf: Vec<u8>) -> io::Result<Vec<u8>>;
+    /// Write all of `buf`.
+    async fn send(&self, buf: Vec<u8>) -> io::Result<Vec<u8>>;
+}
+
+impl Duplex for TcpStream {
+    async fn recv(&self, buf: Vec<u8>) -> io::Result<Vec<u8>> {
+        let mut s = self;
+        let BufResult(res, buf) = s.read(buf).await;
+        res.map(|_| buf)
+    }
+    async fn send(&self, buf: Vec<u8>) -> io::Result<Vec<u8>> {
+        let mut s = self;
+        let BufResult(res, buf) = s.write_all(buf).await;
+        res.map(|()| buf)
+    }
 }
 
 /// Read more bytes from `s` into the spare capacity of `buf`. `Ok(0)` is EOF.
@@ -181,7 +235,7 @@ async fn write_prefix(
 /// one write for a head and the body bytes read along with it. `last`: nothing
 /// more will be written to `s` (see [`write_last`]).
 async fn send(
-    s: &mut TcpStream,
+    s: &mut impl Io,
     buf: &mut Vec<u8>,
     k: usize,
     head: &mut Vec<u8>,
@@ -190,16 +244,16 @@ async fn send(
 ) -> io::Result<()> {
     if head.is_empty() {
         if last && k == buf.len() {
-            return write_last(s, buf, t).await;
+            return s.write_last(buf, t).await;
         }
-        return write_prefix(s, buf, k, t).await;
+        return s.write_prefix(buf, k, t).await;
     }
     head.extend_from_slice(&buf[..k]);
     buf.drain(..k);
     if last {
-        write_last(s, head, t).await
+        s.write_last(head, t).await
     } else {
-        write_all(s, head, t).await
+        s.write_buf(head, t).await
     }
 }
 
@@ -221,10 +275,10 @@ pub enum Chunks {
 ///
 /// `close`: `dst` takes nothing after this body, so end its stream with it.
 #[allow(clippy::too_many_arguments)]
-pub async fn relay_body(
-    src: &mut TcpStream,
+pub async fn relay_body<S: Io, D: Io>(
+    src: &mut S,
     src_timeout: Duration,
-    dst: &mut TcpStream,
+    dst: &mut D,
     dst_timeout: Duration,
     framing: BodyFraming,
     chunks: Chunks,
@@ -234,19 +288,19 @@ pub async fn relay_body(
 ) -> Result<u64, RelayError> {
     let no_body = matches!(framing, BodyFraming::None | BodyFraming::Length(0));
     if !head.is_empty() && no_body && close {
-        write_last(dst, head, dst_timeout)
+        dst.write_last(head, dst_timeout)
             .await
             .map_err(RelayError::dst)?;
     } else if !head.is_empty() && (buf.is_empty() || no_body) {
-        write_all(dst, head, dst_timeout)
+        dst.write_buf(head, dst_timeout)
             .await
             .map_err(RelayError::dst)?;
     }
-    let fill = async |src: &mut TcpStream, buf: &mut Vec<u8>| -> Result<usize, RelayError> {
+    let fill = async |src: &mut S, buf: &mut Vec<u8>| -> Result<usize, RelayError> {
         if !buf.is_empty() {
             return Ok(buf.len());
         }
-        read_more(src, buf, src_timeout)
+        src.read_more(buf, src_timeout)
             .await
             .map_err(RelayError::src)
     };
@@ -311,6 +365,13 @@ pub async fn relay_body(
             let mut sent = 0u64;
             loop {
                 if fill(src, buf).await? == 0 {
+                    // A clean end is the only sign that the body is complete:
+                    // under TLS it must be told apart from a cut-off one.
+                    if close {
+                        dst.write_last(buf, dst_timeout)
+                            .await
+                            .map_err(RelayError::dst)?;
+                    }
                     return Ok(sent);
                 }
                 sent += buf.len() as u64;
@@ -333,7 +394,7 @@ pub async fn relay_body(
 /// landed is discarded), so a per-read timeout could silently drop bytes.
 /// Reads are only cancelled when the whole tunnel ends.
 pub async fn tunnel(
-    a: TcpStream,
+    a: impl Duplex,
     b: TcpStream,
     a_prefix: Vec<u8>,
     b_prefix: Vec<u8>,
@@ -359,8 +420,8 @@ pub async fn tunnel(
 }
 
 async fn pump(
-    mut src: &TcpStream,
-    mut dst: &TcpStream,
+    src: &impl Duplex,
+    dst: &impl Duplex,
     mut buf: Vec<u8>,
     cap: usize,
     last: &Cell<Instant>,
@@ -368,15 +429,15 @@ async fn pump(
     buf.reserve(cap.saturating_sub(buf.len()).max(1));
     loop {
         if !buf.is_empty() {
-            match dst.write_all(buf).await {
-                BufResult(Ok(()), b) => buf = b,
-                _ => return,
+            match dst.send(buf).await {
+                Ok(b) => buf = b,
+                Err(_) => return,
             }
             buf.clear();
             last.set(Instant::now());
         }
-        match src.read(buf).await {
-            BufResult(Ok(n), b) if n > 0 => {
+        match src.recv(buf).await {
+            Ok(b) if !b.is_empty() => {
                 buf = b;
                 last.set(Instant::now());
             }
