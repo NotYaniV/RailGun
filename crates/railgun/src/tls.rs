@@ -8,7 +8,7 @@
 //! produced them.
 
 use std::cell::RefCell;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IoSlice, Write};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -178,6 +178,14 @@ impl TlsStream {
     /// Encrypt `plain`; it leaves with the next [`flush`](Self::flush).
     pub(crate) fn write_plain(&self, plain: &[u8]) -> io::Result<()> {
         self.conn.borrow_mut().writer().write_all(plain)
+    }
+
+    /// [`write_plain`](Self::write_plain) for all of `parts` in turn.
+    pub(crate) fn write_plain_vectored(&self, parts: &[IoSlice<'_>]) -> io::Result<()> {
+        let n = self.conn.borrow_mut().writer().write_vectored(parts)?;
+        // Without a buffer limit rustls takes everything.
+        debug_assert_eq!(n, parts.iter().map(|p| p.len()).sum::<usize>());
+        Ok(())
     }
 
     pub(crate) fn wants_write(&self) -> bool {

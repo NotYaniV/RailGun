@@ -42,7 +42,7 @@ use railgun_http::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::config::{Snapshot, Timeouts};
-use crate::conn::{CoreCtx, Head, read_head};
+use crate::conn::{CoreCtx, Head, give_buf, read_head, take_buf};
 use crate::metrics::bump;
 use crate::pool::Upstream;
 use crate::relay::{Io, timed_out, write_keep};
@@ -54,8 +54,9 @@ const MAX_STREAMS: u32 = 128;
 /// Request body bytes accepted ahead of the origin, per stream and in total.
 const STREAM_WINDOW: u32 = 256 << 10;
 const CONNECTION_WINDOW: u32 = 1 << 20;
-/// Response bytes queued in `h2` per stream.
-const SEND_BUFFER: usize = 128 << 10;
+/// Response bytes queued in `h2` per stream. Queueing more only sends the
+/// data through colder caches: 128 KiB was slower on 1 MiB responses.
+const SEND_BUFFER: usize = 64 << 10;
 /// Streams a client may cancel beyond those it lets finish. Cancelling is
 /// normal, but opening streams only to reset them is an attack (CVE-2023-44487).
 const MAX_RESETS: u32 = 2 * MAX_STREAMS;
@@ -84,18 +85,43 @@ struct Pipe {
 }
 
 impl Pipe {
-    /// Encrypt what `h2` wrote: full records only, or `all` of it.
-    fn seal(&self, all: bool) -> io::Result<()> {
+    /// Take what `h2` writes: full records are encrypted straight from
+    /// `bufs`, and only the rest is copied to wait for more.
+    fn write(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         let mut plain = self.plain.borrow_mut();
-        let k = if all {
-            plain.len()
-        } else {
-            plain.len() - plain.len() % RECORD
-        };
-        if k > 0 {
-            self.tls.write_plain(&plain[..k])?;
-            plain.drain(..k);
-            self.backlog.set(self.backlog.get() + k);
+        let n: usize = bufs.iter().map(|b| b.len()).sum();
+        let total = plain.len() + n;
+        let mut full = total - total % RECORD;
+        if full == 0 {
+            bufs.iter().for_each(|b| plain.extend_from_slice(b));
+            return Ok(n);
+        }
+        self.backlog.set(self.backlog.get() + full);
+        // `plain` is shorter than a record, so all of it goes.
+        full -= plain.len();
+        let mut parts = Vec::with_capacity(bufs.len() + 1);
+        parts.push(IoSlice::new(&plain));
+        let mut rest = Vec::new();
+        for b in bufs {
+            let (now, later) = b.split_at(full.min(b.len()));
+            full -= now.len();
+            parts.push(IoSlice::new(now));
+            rest.push(later);
+        }
+        self.tls.write_plain_vectored(&parts)?;
+        drop(parts);
+        plain.clear();
+        rest.iter().for_each(|b| plain.extend_from_slice(b));
+        Ok(n)
+    }
+
+    /// Encrypt what is still waiting.
+    fn seal(&self) -> io::Result<()> {
+        let mut plain = self.plain.borrow_mut();
+        if !plain.is_empty() {
+            self.tls.write_plain(&plain)?;
+            self.backlog.set(self.backlog.get() + plain.len());
+            plain.clear();
         }
         Ok(())
     }
@@ -147,14 +173,7 @@ impl AsyncWrite for End {
             p.blocked.set(true);
             return Poll::Pending;
         }
-        let mut n = 0;
-        let mut plain = p.plain.borrow_mut();
-        for b in bufs {
-            plain.extend_from_slice(b);
-            n += b.len();
-        }
-        drop(plain);
-        Poll::Ready(p.seal(false).map(|()| n))
+        Poll::Ready(p.write(bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -303,7 +322,7 @@ async fn drive(pipe: &Rc<Pipe>, ctx: &Rc<CoreCtx>, snap: &Snapshot) -> io::Resul
                 }
             }
 
-            pipe.seal(true)?;
+            pipe.seal()?;
             if writing.is_terminated() && pipe.tls.wants_write() {
                 writing.set(pipe.flush(t.write).fuse());
             }
@@ -424,7 +443,7 @@ async fn proxy(
     let mut body = Body::new(body, &req)?;
     let has_body = !body.done;
     let cap = snap.limits.copy_buffer.max(snap.limits.upstream_buffer);
-    let mut out = ctx.take_buf(cap);
+    let mut out = take_buf(cap);
     append_request_head(&mut out, &req, host, &body)?;
     bump(&m.bytes_in, out.len() as u64);
 
@@ -462,7 +481,7 @@ async fn proxy(
     if !up.reused {
         bump(&m.upstream_connects, 1);
     }
-    let mut ubuf = ctx.take_buf(cap);
+    let mut ubuf = take_buf(cap);
     let retryable = !has_body && req.method.is_idempotent();
     let (mut n, mut head) = loop {
         let first = unless_reset(
@@ -486,7 +505,7 @@ async fn proxy(
             r => break r?,
         }
     };
-    ctx.give_buf(out);
+    give_buf(out);
     bump(&m.bytes_in, body.received);
 
     while head.informational() {
@@ -520,7 +539,7 @@ async fn proxy(
         pos: n,
     };
     if framing != BodyFraming::None {
-        let sent = relay(&mut src, &mut down, framing, ctx, cap, t).await?;
+        let sent = relay(&mut src, &mut down, framing, cap, t).await?;
         bump(&m.bytes_out, sent);
     }
     // Bytes past the response belong to nobody: such an origin is out of sync.
@@ -528,7 +547,7 @@ async fn proxy(
         ctx.pool.release(src.up);
     }
     if src.buf.capacity() > 0 {
-        ctx.give_buf(src.buf);
+        give_buf(src.buf);
     }
     Ok(())
 }
@@ -774,7 +793,6 @@ impl Source {
     async fn fill(
         &mut self,
         down: &mut SendStream<Bytes>,
-        ctx: &CoreCtx,
         cap: usize,
         t: Duration,
     ) -> Result<bool, Fail> {
@@ -783,7 +801,7 @@ impl Source {
         }
         self.pos = 0;
         if self.buf.capacity() == 0 {
-            self.buf = ctx.take_buf(cap);
+            self.buf = take_buf(cap);
         }
         self.buf.clear();
         let read = self.up.stream.read_more(&mut self.buf, t);
@@ -801,7 +819,22 @@ impl Source {
             return Bytes::copy_from_slice(&self.buf[start..self.pos]);
         }
         self.pos = 0;
-        Bytes::from(std::mem::take(&mut self.buf)).slice(start..)
+        Bytes::from_owner(Lent(std::mem::take(&mut self.buf))).slice(start..)
+    }
+}
+
+/// A read buffer lent to `h2`; back to this core's free list when sent.
+struct Lent(Vec<u8>);
+
+impl AsRef<[u8]> for Lent {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        give_buf(std::mem::take(&mut self.0));
     }
 }
 
@@ -810,7 +843,6 @@ async fn relay(
     src: &mut Source,
     down: &mut SendStream<Bytes>,
     framing: BodyFraming,
-    ctx: &CoreCtx,
     cap: usize,
     t: &Timeouts,
 ) -> Result<u64, Fail> {
@@ -820,7 +852,7 @@ async fn relay(
         BodyFraming::None => {}
         BodyFraming::Length(length) => {
             while sent < length {
-                if !src.fill(down, ctx, cap, t.upstream).await? {
+                if !src.fill(down, cap, t.upstream).await? {
                     return Err(cut_off());
                 }
                 let k = ((src.buf.len() - src.pos) as u64).min(length - sent);
@@ -833,7 +865,7 @@ async fn relay(
             let mut decoded = Vec::new();
             let mut done = false;
             while !done {
-                if !src.fill(down, ctx, cap, t.upstream).await? {
+                if !src.fill(down, cap, t.upstream).await? {
                     return Err(cut_off());
                 }
                 let used;
@@ -850,7 +882,7 @@ async fn relay(
             }
         }
         BodyFraming::UntilClose => {
-            while src.fill(down, ctx, cap, t.upstream).await? {
+            while src.fill(down, cap, t.upstream).await? {
                 let k = src.buf.len() - src.pos;
                 sent += k as u64;
                 send(down, src.take(k), false, t.write).await?;
