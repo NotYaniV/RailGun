@@ -35,7 +35,7 @@ const OUT_BUF: usize = 4096;
 /// cross-thread wake (waking hundreds of tasks from another thread can fill
 /// the runtime's remote queue while that thread holds a lock the core needs).
 #[derive(Default)]
-struct Drain {
+pub(crate) struct Drain {
     on: Cell<bool>,
     /// One slot per waiting connection; freed slots are reused.
     wakers: RefCell<Vec<Option<Waker>>>,
@@ -50,7 +50,7 @@ impl Drain {
         }
     }
 
-    fn wait(&self) -> DrainWait<'_> {
+    pub(crate) fn wait(&self) -> DrainWait<'_> {
         DrainWait {
             drain: self,
             slot: None,
@@ -58,7 +58,7 @@ impl Drain {
     }
 }
 
-struct DrainWait<'a> {
+pub(crate) struct DrainWait<'a> {
     drain: &'a Drain,
     slot: Option<usize>,
 }
@@ -108,7 +108,7 @@ pub struct CoreCtx {
     bufs: RefCell<Vec<Vec<u8>>>,
     /// Read and write buffers of closed client connections.
     conn_bufs: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
-    drain: Drain,
+    pub(crate) drain: Drain,
     active: Cell<usize>,
 }
 
@@ -170,14 +170,14 @@ impl CoreCtx {
     }
 
     /// An upstream-side buffer for one exchange, from this core's free list.
-    fn take_buf(&self, cap: usize) -> Vec<u8> {
+    pub(crate) fn take_buf(&self, cap: usize) -> Vec<u8> {
         match self.bufs.borrow_mut().pop() {
             Some(b) if b.capacity() >= cap => b,
             _ => Vec::with_capacity(cap),
         }
     }
 
-    fn give_buf(&self, mut b: Vec<u8>) {
+    pub(crate) fn give_buf(&self, mut b: Vec<u8>) {
         b.clear();
         let mut bufs = self.bufs.borrow_mut();
         if bufs.len() < 64 {
@@ -187,7 +187,7 @@ impl CoreCtx {
 }
 
 /// Outcome of reading a message head.
-enum Head<H> {
+pub(crate) enum Head<H> {
     Ok(usize, H),
     /// Clean close before any byte of a new message.
     Closed,
@@ -196,14 +196,14 @@ enum Head<H> {
     Io(io::Error),
 }
 
-type ParseFn<H> = fn(&[u8]) -> Result<Option<(usize, H)>, HeadError>;
+pub(crate) type ParseFn<H> = fn(&[u8]) -> Result<Option<(usize, H)>, HeadError>;
 
 /// Read until `parse` finds a complete head in `buf`, which keeps any bytes
 /// already read. A head that does not fit in `limit` bytes is `HeadTooLarge`.
 /// `first_byte_timeout` bounds the wait for the first byte; `head_timeout` is
 /// a deadline for the whole head from then on, so a client trickling one byte
 /// at a time cannot hold the connection (slowloris).
-async fn read_head<H>(
+pub(crate) async fn read_head<H>(
     s: &mut impl Io,
     buf: &mut Vec<u8>,
     limit: usize,
@@ -295,8 +295,12 @@ pub fn serve_tls(down: TcpStream, ctx: Rc<CoreCtx>) -> impl Future<Output = ()> 
         let Some(tls) = &snap.tls else { return };
         let accepted = TlsStream::accept(down, tls.config.clone(), snap.timeouts.head).await;
         drop(snap);
-        if let Ok(down) = accepted {
-            with_buffers(down, &active.0).await;
+        match accepted {
+            // Boxed: its state is large, and every TLS connection's task
+            // would reserve room for it.
+            Ok(down) if down.is_h2() => Box::pin(crate::h2::serve(down, &active.0)).await,
+            Ok(down) => with_buffers(down, &active.0).await,
+            Err(_) => {}
         }
     }
 }

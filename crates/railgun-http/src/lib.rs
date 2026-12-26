@@ -13,11 +13,11 @@ pub mod response;
 pub mod serialize;
 
 pub use chunked::ChunkScanner;
-pub use request::{RequestHead, parse_request};
+pub use request::{RequestHead, parse_request, strip_port};
 pub use response::{ResponseHead, parse_response};
 pub use serialize::{
     append_error_response, append_request_head, append_response_head,
-    append_response_head_dechunked,
+    append_response_head_dechunked, is_hop_by_hop,
 };
 
 /// Maximum header fields in one message head. More is rejected with 431.

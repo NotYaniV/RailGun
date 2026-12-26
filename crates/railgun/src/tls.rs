@@ -58,7 +58,7 @@ pub fn load(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
         .with_no_client_auth()
         .with_single_cert(chain, key_der)
         .map_err(|e| format!("{}: {e}", cert.display()))?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config.ticketer = ticketer()?;
     // Resumption state travels in the tickets; nothing is kept here.
     config.session_storage = Arc::new(NoServerSessionStorage {});
@@ -124,7 +124,7 @@ impl TlsStream {
 
     /// Feed rustls more ciphertext, from `rx` or else the socket. Returns the
     /// bytes it took: 0 is the end of the TCP stream.
-    async fn receive(&self) -> io::Result<usize> {
+    pub(crate) async fn receive(&self) -> io::Result<usize> {
         let mut rx = self.rx.take();
         if rx.pos == rx.buf.len() {
             rx.pos = 0;
@@ -154,22 +154,39 @@ impl TlsStream {
     /// have been cut short by an attacker.
     async fn recv_into(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
         loop {
-            {
-                let mut conn = self.conn.borrow_mut();
-                let mut reader = conn.reader();
-                match reader.fill_buf() {
-                    Ok(plain) => {
-                        let n = plain.len().min(buf.capacity() - buf.len());
-                        buf.extend_from_slice(&plain[..n]);
-                        reader.consume(n);
-                        return Ok(n);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
-                }
+            let room = buf.capacity() - buf.len();
+            match self.read_plain(room, |plain| buf.extend_from_slice(plain)) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                r => return r,
             }
             self.receive().await?;
         }
+    }
+
+    /// Hand `f` up to `max` bytes already decrypted; 0 is a clean end, and
+    /// `WouldBlock` means [`receive`](Self::receive) more first.
+    pub(crate) fn read_plain(&self, max: usize, f: impl FnOnce(&[u8])) -> io::Result<usize> {
+        let mut conn = self.conn.borrow_mut();
+        let mut reader = conn.reader();
+        let plain = reader.fill_buf()?;
+        let n = plain.len().min(max);
+        f(&plain[..n]);
+        reader.consume(n);
+        Ok(n)
+    }
+
+    /// Encrypt `plain`; it leaves with the next [`flush`](Self::flush).
+    pub(crate) fn write_plain(&self, plain: &[u8]) -> io::Result<()> {
+        self.conn.borrow_mut().writer().write_all(plain)
+    }
+
+    pub(crate) fn wants_write(&self) -> bool {
+        self.conn.borrow().wants_write()
+    }
+
+    /// Whether the client chose HTTP/2 (ALPN).
+    pub fn is_h2(&self) -> bool {
+        self.conn.borrow().alpn_protocol() == Some(b"h2")
     }
 
     /// Collect everything rustls has queued into `tx` and take it.
@@ -183,7 +200,7 @@ impl TlsStream {
         Ok(tx)
     }
 
-    async fn flush(&self) -> io::Result<()> {
+    pub(crate) async fn flush(&self) -> io::Result<()> {
         let tx = self.queued()?;
         if tx.is_empty() {
             return Ok(());
@@ -194,7 +211,7 @@ impl TlsStream {
     }
 
     async fn send(&self, plain: &[u8]) -> io::Result<()> {
-        self.conn.borrow_mut().writer().write_all(plain)?;
+        self.write_plain(plain)?;
         self.flush().await
     }
 }
