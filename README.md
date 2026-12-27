@@ -11,7 +11,37 @@ Go predecessor, with its benchmark methodology and defect history, is
 ## Status
 
 Under construction: HTTP/1.1, plaintext and over TLS, and HTTP/2 over TLS,
-proxied to HTTP/1.1 upstreams. No performance numbers have been published yet.
+proxied to HTTP/1.1 upstreams.
+
+## Railgun vs NGINX: early numbers
+
+Measured on 2026-12-27 on a laptop, not on the benchmark rig. Treat these as a
+development gauge: the result this project is aiming for (sustained throughput
+and tail latency on dedicated Linux hardware) has not been measured yet.
+
+One proxy core each, the same core for both. Medians of 8 to 10 one-second runs
+in alternating order. Over TLS both use TLS 1.3 with the same cipher, key
+exchange and certificate.
+
+| Workload | NGINX req/s | Railgun req/s | Difference | CPU per request, NGINX / Railgun |
+|---|---:|---:|---:|---:|
+| HTTPS, HTTP/1.1, 1 KiB | 103,560 | 144,303 | **+39%** | 9.4 / 6.5 µs |
+| HTTPS, HTTP/2, 1 KiB | 131,378 | 158,044 | **+20%** | 7.7 / 6.3 µs |
+| HTTPS, a new connection per request | 3,834 | 8,306 | **+117%** | 257 / 114 µs |
+| HTTPS, HTTP/1.1, 1 MiB | 1,894 | 2,304 | **+22%** | 529 / 430 µs |
+| HTTPS, HTTP/2, 1 MiB | 1,718 | 1,836 | +7% | 585 / 550 µs |
+| Plaintext, 1 KiB | 129,140 | 140,104 | +8% | 7.6 / 6.7 µs |
+| Plaintext, a new connection per request | 65,900 | 68,489 | load generator was the limit | 12.3 / 10.9 µs |
+| Plaintext, 1 MiB | 5,295 | 5,100 | -4% | 189 / 197 µs |
+
+- **Noise:** a second build of the same Railgun commit, run as a control, came
+  within 4% of the first on every row. Individual runs vary far more than that. The
+  1 MiB plaintext result is a tie, and the ranges overlap for every row except
+  the new-connection HTTPS one and HTTPS over HTTP/1.1 at 1 KiB.
+- **No latency claim:** the load generator, origin and proxy share a 4-vCPU VM
+  (Apple M3, Linux 6.8, NGINX 1.31.11), which makes tail latency meaningless.
+- Medians with their full ranges: [bench/vs-nginx-2026-12-27.txt](bench/vs-nginx-2026-12-27.txt).
+  To repeat it: `scripts/vs-nginx.sh`.
 
 ## Build and test
 
@@ -56,10 +86,8 @@ Notes:
   limit at startup. `head_ms` was enforced per read rather than for the whole
   head; it is now a deadline.
 
-**No performance comparison with NGINX has been made yet.** The stress
-numbers come from a shared VM with the load generator, origin and proxy on the
-same 4 vCPUs. They are not benchmark results. The NGINX comparison is a
-separate harness and rig milestone.
+The stress numbers come from a shared VM with the load generator, origin and
+proxy on the same 4 vCPUs. They are not benchmark results.
 
 ## License
 
