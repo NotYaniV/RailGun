@@ -1,0 +1,44 @@
+scripts/vs-nginx.sh at 1a3bafb, 2026-12-27. 'base' is a second build of the same commit (A/A control).
+Apple M3 laptop, Linux 6.8.0 VM (4 vCPU, aarch64), NGINX 1.31.11.
+
+$ BASE=origin/main WORKLOADS=T1,T1h2 REPS=10 DUR=1
+tls: Ciphersuite: TLS_AES_256_GCM_SHA384; Negotiated TLS1.3 group: X25519MLKEM768; Protocol version: TLSv1.3; Signature type: ecdsa_secp256r1_sha256
+proxy cpus 0, origin 1,2, load 3; 10 x 1s, medians [min-max]
+T1    max nginx    rps  103560 [68772-107770]   cpu/req   9.43us err 0  busy% [99, 47, 56, 63]
+T1    max base     rps  142887 [118936-148146]  cpu/req   6.64us err 0  busy% [95, 49, 64, 73]
+T1    max railgun  rps  144303 [131097-154031]  cpu/req   6.52us err 0  busy% [96, 55, 56, 68]
+T1h2    max nginx    rps  131378 [102210-139047]  cpu/req   7.69us err 0  busy% [102, 59, 51, 56]
+T1h2    max base     rps  158130 [118519-171475]  cpu/req   6.26us err 0  busy% [99, 63, 63, 29]
+T1h2    max railgun  rps  158044 [137721-171242]  cpu/req   6.30us err 0  busy% [99, 66, 66, 30]
+
+$ BASE=origin/main WORKLOADS=T4,T4h2 REPS=10 DUR=1
+tls: Ciphersuite: TLS_AES_256_GCM_SHA384; Negotiated TLS1.3 group: X25519MLKEM768; Protocol version: TLSv1.3; Signature type: ecdsa_secp256r1_sha256
+proxy cpus 0, origin 1,2, load 3; 10 x 1s, medians [min-max]
+T4    max nginx    rps    1894 [1752-2211]      cpu/req 529.22us err 0  busy% [110, 14, 13, 82]
+T4    max base     rps    2248 [1818-2777]      cpu/req 444.84us err 0  busy% [110, 47, 25, 88]
+T4    max railgun  rps    2304 [1886-2793]      cpu/req 430.43us err 0  busy% [100, 46, 25, 79]
+T4h2    max nginx    rps    1718 [1609-1939]      cpu/req 585.27us err 0  busy% [99, 32, 13, 73]
+T4h2    max base     rps    1850 [1759-2052]      cpu/req 543.25us err 0  busy% [101, 22, 16, 69]
+T4h2    max railgun  rps    1836 [1568-2105]      cpu/req 550.26us err 0  busy% [100, 26, 20, 68]
+
+$ BASE=origin/main WORKLOADS=T3 REPS=8 DUR=1 ORIGIN_CPUS=1 LOAD_CPUS=1,2,3
+tls: Ciphersuite: TLS_AES_256_GCM_SHA384; Negotiated TLS1.3 group: X25519MLKEM768; Protocol version: TLSv1.3; Signature type: ecdsa_secp256r1_sha256
+proxy cpus 0, origin 1, load 1,2,3; 8 x 1s, medians [min-max]
+T3    max nginx    rps    3834 [3649-4292]      cpu/req 257.25us err 0  busy% [110, 110, 98, 109]
+T3    max base     rps    8424 [7177-8726]      cpu/req 111.93us err 0  busy% [95, 102, 101, 100]
+T3    max railgun  rps    8306 [6134-8641]      cpu/req 113.78us err 0  busy% [95, 99, 101, 102]
+
+$ BASE=origin/main WORKLOADS=W1,W3,W4 REPS=8 DUR=1
+proxy cpus 0, origin 1,2, load 3; 8 x 1s, medians [min-max]
+W1    max nginx    rps  129140 [72129-151754]   cpu/req   7.59us err 0  busy% [95, 61, 59, 55]
+W1    max base     rps  141519 [64798-171567]   cpu/req   6.77us err 0  busy% [99, 62, 55, 53]
+W1    max railgun  rps  140104 [99378-170967]   cpu/req   6.72us err 0  busy% [97, 62, 58, 55]
+W1    max null     rps  290015 [290015-290015]  cpu/req   0.03us err 0  busy% [1, 93, 93, 84]
+W3    max nginx    rps   65900 [48443-74868]    cpu/req  12.29us err 0  busy% [83, 33, 35, 99]
+W3    max base     rps   67890 [51483-75329]    cpu/req  10.80us err 0  busy% [73, 37, 34, 100]
+W3    max railgun  rps   68489 [51211-75735]    cpu/req  10.92us err 0  busy% [72, 37, 34, 101]
+W3    max null     rps   76886 [76886-76886]    cpu/req   0.00us err 0  busy% [0, 60, 74, 100]
+W4    max nginx    rps    5295 [3986-5672]      cpu/req 188.94us err 0  busy% [110, 37, 33, 77]
+W4    max base     rps    5329 [2231-5743]      cpu/req 187.91us err 0  busy% [110, 42, 34, 77]
+W4    max railgun  rps    5100 [4287-5833]      cpu/req 196.82us err 0  busy% [101, 39, 39, 68]
+W4    max null     rps    5906 [5906-5906]      cpu/req   0.00us err 0  busy% [0, 52, 50, 94]
